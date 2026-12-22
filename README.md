@@ -2,6 +2,20 @@
 
 Chris 系列的 Android 代理 App（`hk.chris.proxy`），針對 GrapheneOS / Android 17 保留正確的 SSID 權限邊界。
 
+**[下載 1.5.0 正式版 APK](https://github.com/Chrisyin1019/chris-proxy/raw/refs/tags/v1.5.0/dist/Chris-Proxy-1.5.0-arm64.apk)**　·　Android 8.0 以上　·　ARM64　·　[SHA-256](https://github.com/Chrisyin1019/chris-proxy/blob/v1.5.0/dist/SHA256SUMS)
+
+公開版沿用原正式簽章，不含預設節點、私人 CA 或預設更新站。已安裝舊版的使用者可直接覆蓋升級。
+
+## 操作截圖
+
+| 首頁與連線狀態 | 節點與延遲測試 | 新增節點 |
+| :---: | :---: | :---: |
+| ![首頁顯示目前模式與所選節點](docs/screenshots/home.png) | ![節點列表與測試全部延遲入口](docs/screenshots/nodes.png) | ![貼上連結或手動選擇協議](docs/screenshots/choice.png) |
+| **分流規則** | **個別 App 的連線與 IP 版本** | **私人 DNS、廣告過濾與斷線保護** |
+| ![分流規則與清單匯入](docs/screenshots/rules.png) | ![指定 App 的連線方式與目的 IP 版本](docs/screenshots/per-app.png) | ![網路、廣告過濾與系統 VPN 設定](docs/screenshots/settings.png) |
+
+以上畫面取自 1.5.0 公開版的 Android 模擬器。示範節點使用保留網域，未啟動 VPN 或執行測速。點選截圖可查看原圖。
+
 ## 1.5.0 使用方式（正式版 28）
 
 - 固定分頁依序為「首頁」「節點」「分流」「記錄」「設定」。點選目前分頁可回到該分頁主畫面，再點一次回到頁首。返回鍵先離開子頁，首頁按返回會退到背景。
@@ -30,7 +44,7 @@ Java 前景服務使用既有 sing-box Go 核心。只有 TUN 就緒且經本機
 - **規則集（RULE-SET）**：一整份網域／IP 清單由一條規則決定走向，產生 sing-box 設定時合併成單一條陣列規則；來自網址的規則集每天開啟 App 時自動更新，也可手動更新。
 - 可匯入 Loon / Surge 設定的 `[Rule]` 段落（`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR(6)`、`DST-PORT`、`FINAL`）；其他策略名稱一律對應「目前使用的節點」。不匯入腳本、重寫、MITM 或遠端規則集。
 
-## 應用分流（1.5.01）
+## 應用分流
 
 從「分流規則 → 應用分流 → 選擇 App」搜尋名稱或套件名。每個 App 預設遵循規則且允許雙棧。點選已設定的 App 可恢復預設。
 
