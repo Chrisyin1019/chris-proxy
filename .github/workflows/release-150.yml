@@ -1,0 +1,26 @@
+name: Publish Chris Proxy 1.5.0
+on:
+  push:
+    tags: ['v1.5.0']
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'Chrisyin1019/chris-proxy' && github.ref == 'refs/tags/v1.5.0' && github.event.created
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify signed APK and publish the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          echo '6c58260182056d9d92126ae6e8399b0f7bdb82d11eca38bb78e229646cbb4dae  Chris-Proxy-1.5.0-arm64.apk' | sha256sum -c -
+          sha256sum Chris-Proxy-1.5.0-arm64.apk > SHA256SUMS
+          gh release create v1.5.0 Chris-Proxy-1.5.0-arm64.apk SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title 'Chris Proxy 1.5.0' \
+            --notes-file notes.md
