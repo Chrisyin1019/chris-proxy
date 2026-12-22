@@ -16,12 +16,17 @@ public final class RuleSet {
     public final String error;
 
     public RuleSet(String id, String name, String url, int count, long updatedAt, String error) {
-        this.id = id;
+        this.id = requireId(id);
         this.name = name == null || name.trim().isEmpty() ? "未命名清單" : name.trim();
         this.url = url == null ? "" : url;
         this.count = count;
         this.updatedAt = updatedAt;
         this.error = error == null ? "" : error;
+    }
+
+    static String requireId(String id) {
+        if (id == null || !id.matches("[0-9a-f]{12}")) throw new IllegalArgumentException("規則集 ID 無效");
+        return id;
     }
 
     public boolean updatable() {

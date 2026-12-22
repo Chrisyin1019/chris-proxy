@@ -1,12 +1,16 @@
 # Architecture
 
-## Screens（Chris ERP Android 式）
+## 畫面
 
-- 左側抽屜：首頁、節點、分流規則（▸ 規則／規則集／匯入清單）、運行記錄；底部設定＋連線燈。
-- 首頁儀表板：「還活著嗎」狀態塊 → 開始／中斷連線 → 「需要處理」計數列 → 出站模式、分流摘要。
-- 節點、規則、規則集、Wi-Fi 例外：三行列，點一下開 BottomSheet 詳情與動作。
-- 匯入預覽：條數與類型、名稱、走向，存成規則集或拆成規則。
-- 設定：深淺色、Wi-Fi 例外、私人 DNS、廣告過濾、導出節點、版本。
+首頁、節點、分流、記錄與設定使用固定的 Material 底部導覽。每個子頁保留所屬分頁的選取狀態。系統列、螢幕缺口與鍵盤的安全間距由根視圖統一處理。待處理項目位於首頁內容內，詳情使用對話框。
+
+## Java 與 Go 核心
+
+- Java 管理 Android 授權、網路事件、生命週期及探測。沿用 sing-box libbox 1.14.0 AAR，由 Go 執行原有 TUN、DNS、分流、代理協議與網路重設。
+- 每次建立 VPN 後由服務持有原始檔案描述符，交給核心的描述符獨立複製。重新建立介面成功後才釋放舊介面。手動停止、系統撤權或服務銷毀時釋放保留的描述符。
+- ProbePlan 讀取已編譯設定，僅在記憶體加入隨機帳密的本機 SOCKS 入口。專用規則按入口與帳號比對，未命中就拒絕。Wi-Fi 例外須 Java 和 Go 共同確認。原有 TUN 規則順序、FINAL 與 DNS 保持不變。
+- LinkHealth 將網路切換、設定變動或逾時前的舊探測作廢。連續失敗先重設網路，只有本機入口連續三次失效才觸發探測所要求的核心重建。重試延遲上限為 60 秒。亮屏或回到前景會檢查超過 90 秒的舊結果。
+- Go 呼叫超時且還持有 VPN 時保留介面並顯示核心無回應。呼叫返回時再嘗試重建。若呼叫持續卡住，使用者仍可手動中斷。程序生命週期以外的保護依賴系統 VPN 封鎖。
 
 ## External import
 
@@ -17,7 +21,7 @@
 ```text
 MainActivity
   -> VpnService.prepare()
-  -> ProxyVpnService (foreground, state: STOPPED/STARTING/RUNNING/FAILED)
+  -> ProxyVpnService (foreground, verify before RUNNING)
   -> CommandServer + LibboxPlatform
   -> sing-box libbox
   -> Android VpnService.Builder TUN
@@ -28,15 +32,11 @@ MainActivity
 
 ## Routing semantics
 
-sing-box route rules 依序為：
+以下列出 TUN 流量的比對順序。檢測入口的專用規則不會比對 TUN。
 
-1. `sniff`（讓網域規則也能比對直接以 IP 連線的流量）
-2. DNS hijack
-3. 私有 IP → direct
-4. 廣告網域清單 → reject（單一規則、網域陣列）
-5. 使用者規則，依列表順序；規則集展開為一條含 domain/domain_suffix/domain_keyword/ip_cidr 陣列的規則（同一條內為 OR）
-6. `final` = FINAL 去向（封鎖時以最後一條 reject 實作）
+1. 禁止連線的 App 優先拒絕，再進行 sniff、DNS 接管及 App 目的位址版本限制。
+2. 私有位址和指定 Wi-Fi 例外直連。
+3. 按廣告過濾範圍、App 指定直連或代理及出站模式處理。規則模式繼續依使用者規則和 FINAL 決定出站。只過濾代理時，在對應代理規則前比對廣告清單。
+4. 全局代理及全部直連模式保留既有例外。封鎖型 FINAL 以最後一條拒絕規則實作。
 
-全局代理模式保留 1–4、略過使用者規則，final 為 proxy；全部直連模式只保留 1–3，final 為 direct。節點 ID 為原始設定的 SHA-256 前 12 hex，不洩漏內容且不受排序影響。
-
-設定變更時 `MainActivity` 送出 `ACTION_RELOAD`，service 重新產生設定、`checkConfig` 後 `startOrReloadService`；失敗則保留舊設定。
+設定變更先由 Libbox.checkConfig 驗證，失敗時保留舊設定。若核心在套用時失敗，保留 VPN 並進入恢復流程。

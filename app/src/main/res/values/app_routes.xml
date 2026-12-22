@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_route_picker_error">未能讀取 App 清單，請稍後重試</string>
+    <string name="app_route_follow">依目前模式、分流規則和預設去向處理。</string>
+    <string name="app_route_proxy">使用目前節點。區網、Wi-Fi 例外和全部直連模式仍走直連。</string>
+    <string name="app_route_direct">由 VPN 連到目的地，使用本地網路出口。</string>
+    <string name="app_route_block">VPN 運行時拒絕可辨識的連線，包含區域網路。</string>
+</resources>

@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
+umask 077
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$project_dir/app/keys"
-if [[ -f "$project_dir/app/keys/neutralproxy-debug.keystore" ]]; then
-  echo "project-local debug keystore already exists"
+target="$project_dir/app/keys/chrisproxy-dev.keystore"
+if [[ -e "$target" ]]; then
+  echo "Project development key already exists."
   exit 0
 fi
-keytool -genkeypair -noprompt \
-  -keystore "$project_dir/app/keys/neutralproxy-debug.keystore" \
-  -storepass neutralproxy-debug-only \
-  -alias neutralproxy-debug \
-  -keypass neutralproxy-debug-only \
-  -keyalg RSA -keysize 2048 -validity 3650 \
-  -dname "CN=NeutralProxy Local Debug, OU=Local, O=NeutralProxy, L=Local, ST=Local, C=TW"
+: "${CHRIS_PROXY_DEV_PASSWORD:?Set a development password in the environment first}"
+keytool -genkeypair -noprompt -keystore "$target" \
+  -storepass:env CHRIS_PROXY_DEV_PASSWORD -keypass:env CHRIS_PROXY_DEV_PASSWORD \
+  -alias chrisproxy-dev -keyalg RSA -keysize 2048 -validity 3650 \
+  -dname "CN=Local Development"

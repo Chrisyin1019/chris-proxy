@@ -85,29 +85,17 @@ public class UpdateUiGateTest {
     }
 
     @Test
-    public void recreatedActivityWaitsForOldWorkerToFinish() {
+    public void cancelledWorkerCannotUnlockOrUpdateItsReplacement() {
         Fixture f = new Fixture();
         assertTrue(f.ui.begin());
-        // ON_DESTROY may precede Activity.isDestroyed(): the explicit gate must still close.
-        f.ui.destroy(f::dismiss);
-        assertTrue("Destroy unlocked a still-writing worker", f.busy.get());
-        assertFalse(f.ui.isAlive());
-
-        AtomicBoolean shared = f.busy;
-        UpdateUiGate replacement = new UpdateUiGate(() -> true, f.queue::add, shared);
-        assertFalse("New activity raced an old partial APK writer", replacement.begin());
-
         f.ui.progress(() -> f.progress++);
+        f.ui.cancel(f::dismiss);
+        UpdateUiGate next = new UpdateUiGate(() -> true, f.queue::add, f.busy);
+        assertTrue(next.begin());
         f.ui.complete(f::dismiss, f::dialog);
         f.drain();
-        assertFalse(f.busy.get());
-        assertEquals(0, f.dialogs);
-        assertEquals(0, f.progress);
-
-        assertTrue("Recreated activity could not check again", replacement.begin());
-        f.ui.progress(() -> f.progress++);
-        f.drain();
         assertTrue(f.busy.get());
+        assertEquals(0, f.dialogs);
         assertEquals(0, f.progress);
     }
 

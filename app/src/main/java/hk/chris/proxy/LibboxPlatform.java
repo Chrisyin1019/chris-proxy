@@ -41,14 +41,50 @@ final class LibboxPlatform implements PlatformInterface {
     /** Null for the test-only engine, which never opens a TUN. */
     private final VpnService vpn;
     private final ConnectivityManager connectivity;
-    private ParcelFileDescriptor tun;
+    private volatile ParcelFileDescriptor tun;
     private HandlerThread networkThread;
-    private Handler networkHandler;
-    private ConnectivityManager.NetworkCallback networkCallback;
+    private volatile Handler networkHandler;
+    private volatile ConnectivityManager.NetworkCallback networkCallback;
     private volatile Network defaultNetwork;
     private volatile InterfaceUpdateListener interfaceListener;
     /** Called when the underlying network changes, so the core re-reads the Wi-Fi SSID. */
     volatile Runnable onNetworkChanged;
+    private volatile boolean blocked;
+    private volatile boolean wifi;
+    private volatile boolean validated;
+    private volatile boolean monitorFailed;
+    private volatile LinkProperties lastLink;
+
+    boolean hasNetwork() { return !blocked && defaultNetwork != null; }
+
+    // Recover a missing callback after sleep. Never override an explicit blocked state.
+    void reconcileMissingNetwork() {
+        Handler handler = networkHandler;
+        ConnectivityManager.NetworkCallback expected = networkCallback;
+        if (handler == null || expected == null) return;
+        handler.post(() -> {
+            if (expected != networkCallback || defaultNetwork != null || blocked) return;
+            try {
+                Network active = physicalNetwork();
+                if (active == null) return;
+                NetworkCapabilities caps = connectivity.getNetworkCapabilities(active);
+                LinkProperties properties = connectivity.getLinkProperties(active);
+                if (caps == null || properties == null || expected != networkCallback) return;
+                expected.onAvailable(active);
+                expected.onCapabilitiesChanged(active, caps);
+                expected.onLinkPropertiesChanged(active, properties);
+            } catch (RuntimeException ignored) {
+                AppLogger.log(service, "WARN", "底層網路尚未就緒");
+            }
+        });
+    }
+    boolean monitorFailed() { return monitorFailed; }
+    String currentSsid() { return wifi && !blocked ? SsidResolver.currentSsid(service) : "<非 Wi-Fi>"; }
+    boolean hasTun() {
+        ParcelFileDescriptor fd = tun;
+        return fd != null && fd.getFileDescriptor().valid();
+    }
+
     private volatile String lastWifiVerdict = "";
 
     LibboxPlatform(VpnService service) {
@@ -91,13 +127,22 @@ final class LibboxPlatform implements PlatformInterface {
             // The app's own latency probes and rule-list downloads go direct,
             // so they measure the real network instead of looping through the tunnel.
             builder.addDisallowedApplication(service.getPackageName());
+            VpnExclusions.configure(service, builder);
             addAllowed(builder, options.getExcludePackage(), false);
         }
         ParcelFileDescriptor established = builder.establish();
         if (established == null) throw new IllegalStateException("VPN interface could not be established");
-        tun = established;
+        // Android hands traffic to the new interface at establish(). The service
+        // keeps the original even while Go releases and rebuilds its own handles.
+        ParcelFileDescriptor working = established;
+        if (vpn instanceof ProxyVpnService) {
+            ((ProxyVpnService) vpn).keepTunnel(established);
+            working = established.dup();
+        }
+        closeTunDescriptor();
+        tun = working;
         AppLogger.log(service, "INFO", "sing-box TUN interface established");
-        return established.getFd();
+        return working.getFd();
     }
 
     private void addPrefixes(VpnService.Builder builder, RoutePrefixIterator iterator) {
@@ -138,16 +183,20 @@ final class LibboxPlatform implements PlatformInterface {
     }
 
     void closeTun() {
+        closeTunDescriptor();
+        stopNetworkMonitor();
+    }
+
+    private void closeTunDescriptor() {
         if (tun != null) {
             try { tun.close(); } catch (Exception ignored) {}
             tun = null;
         }
-        stopNetworkMonitor();
     }
 
     @Override public void autoDetectInterfaceControl(int fd) {
         // Without a VPN (test engine) sockets already use the physical network.
-        if (vpn != null) vpn.protect(fd);
+        if (vpn != null && !vpn.protect(fd)) AppLogger.log(service, "WARN", "系統未接受核心連線保護");
     }
     @Override public boolean usePlatformAutoDetectInterfaceControl() { return true; }
     @Override public boolean useProcFS() { return Build.VERSION.SDK_INT < 29; }
@@ -164,62 +213,91 @@ final class LibboxPlatform implements PlatformInterface {
         networkThread = new HandlerThread("chris-proxy-network-monitor");
         networkThread.start();
         networkHandler = new Handler(networkThread.getLooper());
+        monitorFailed = false;
         networkCallback = new ConnectivityManager.NetworkCallback() {
-            @Override public void onAvailable(Network network) { updateDefaultNetwork(network); }
-            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
-                if (network.equals(defaultNetwork)) updateDefaultNetwork(network);
+            @Override public void onAvailable(Network network) {
+                if (networkCallback != this || network.equals(defaultNetwork)) return;
+                defaultNetwork = network;
+                lastLink = null;
+                blocked = wifi = validated = false;
+                networkChanged();
+            }
+            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                if (networkCallback != this || !network.equals(defaultNetwork)) return;
+                boolean nextWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+                boolean nextValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                if (wifi == nextWifi && validated == nextValidated) return;
+                wifi = nextWifi;
+                validated = nextValidated;
+                networkChanged();
             }
             @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
-                if (network.equals(defaultNetwork)) notifyInterface(network, properties);
+                if (networkCallback != this || !network.equals(defaultNetwork)) return;
+                boolean changed = !properties.equals(lastLink);
+                lastLink = properties;
+                notifyInterface(network, properties);
+                if (changed) networkChanged();
+            }
+            @Override public void onBlockedStatusChanged(Network network, boolean value) {
+                if (networkCallback != this || !network.equals(defaultNetwork) || blocked == value) return;
+                blocked = value;
+                networkChanged();
             }
             @Override public void onLost(Network network) {
-                if (network.equals(defaultNetwork)) {
-                    defaultNetwork = null;
-                    if (vpn != null) vpn.setUnderlyingNetworks(null);
-                    InterfaceUpdateListener current = interfaceListener;
-                    if (current != null) current.updateDefaultInterface("", -1, false, false);
-                    networkChanged();
-                    AppLogger.log(service, "WARN", "底層網路已中斷，等待新的 Wi-Fi 或行動網路");
-                }
+                if (networkCallback != this || !network.equals(defaultNetwork)) return;
+                defaultNetwork = null;
+                lastLink = null;
+                blocked = wifi = validated = false;
+                networkChanged();
+                InterfaceUpdateListener current = interfaceListener;
+                if (current != null) current.updateDefaultInterface("", -1, false, false);
+                AppLogger.log(service, "WARN", "底層網路已中斷，保留 VPN 等待網路");
             }
         };
         NetworkRequest request = new NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
                 .build();
         try {
+            Network active = physicalNetwork();
+            if (active != null) {
+                defaultNetwork = active;
+                NetworkCapabilities caps = connectivity.getNetworkCapabilities(active);
+                wifi = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+                lastLink = connectivity.getLinkProperties(active);
+                if (lastLink != null) notifyInterface(active, lastLink);
+                networkChanged();
+            }
             if (Build.VERSION.SDK_INT >= 31) {
                 connectivity.registerBestMatchingNetworkCallback(request, networkCallback, networkHandler);
-            } else if (Build.VERSION.SDK_INT >= 28) {
-                connectivity.requestNetwork(request, networkCallback, networkHandler);
             } else {
-                connectivity.registerDefaultNetworkCallback(networkCallback, networkHandler);
+                connectivity.requestNetwork(request, networkCallback, networkHandler);
             }
-            Network active = connectivity.getActiveNetwork();
-            if (active != null) updateDefaultNetwork(active);
         } catch (RuntimeException error) {
+            monitorFailed = true;
+            networkChanged();
             AppLogger.log(service, "WARN", "底層網路監聽啟動失敗=" + error.getClass().getSimpleName());
         }
     }
 
     @Override public synchronized void closeDefaultInterfaceMonitor(InterfaceUpdateListener listener) {
-        if (interfaceListener == listener) interfaceListener = null;
+        if (interfaceListener != listener) return;
+        interfaceListener = null;
         stopNetworkMonitor();
     }
 
     private void networkChanged() {
-        Runnable hook = onNetworkChanged;
-        if (hook != null) {
-            try { hook.run(); } catch (Exception ignored) {}
+        Network network = defaultNetwork;
+        if (vpn != null) {
+            try {
+                vpn.setUnderlyingNetworks(network == null || blocked ? new Network[0] : new Network[]{network});
+            } catch (RuntimeException ignored) {
+                AppLogger.log(service, "WARN", "底層網路尚未套用");
+            }
         }
-    }
-
-    private void updateDefaultNetwork(Network network) {
-        defaultNetwork = network;
-        networkChanged();
-        if (vpn != null) vpn.setUnderlyingNetworks(new Network[]{network});
-        LinkProperties properties = connectivity.getLinkProperties(network);
-        if (properties != null) notifyInterface(network, properties);
+        Runnable hook = onNetworkChanged;
+        if (hook != null) hook.run();
     }
 
     private void notifyInterface(Network network, LinkProperties properties) {
@@ -239,11 +317,15 @@ final class LibboxPlatform implements PlatformInterface {
     }
 
     private synchronized void stopNetworkMonitor() {
-        if (connectivity != null && networkCallback != null) {
-            try { connectivity.unregisterNetworkCallback(networkCallback); } catch (Exception ignored) {}
-        }
+        ConnectivityManager.NetworkCallback callback = networkCallback;
         networkCallback = null;
+        interfaceListener = null;
+        if (connectivity != null && callback != null) {
+            try { connectivity.unregisterNetworkCallback(callback); } catch (Exception ignored) {}
+        }
         defaultNetwork = null;
+        lastLink = null;
+        blocked = wifi = validated = false;
         if (networkThread != null) networkThread.quitSafely();
         networkThread = null;
         networkHandler = null;
@@ -273,24 +355,39 @@ final class LibboxPlatform implements PlatformInterface {
                 Network network = currentNetwork();
                 if (network == null) { ctx.errnoCode(android.system.OsConstants.ENETDOWN); return; }
                 java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+                java.util.concurrent.atomic.AtomicBoolean complete = new java.util.concurrent.atomic.AtomicBoolean();
                 android.os.CancellationSignal cancel = new android.os.CancellationSignal();
-                ctx.onCancel(cancel::cancel);
+                ctx.onCancel(() -> {
+                    if (complete.compareAndSet(false, true)) {
+                        cancel.cancel();
+                        done.countDown();
+                    }
+                });
                 android.net.DnsResolver.getInstance().rawQuery(network, message, android.net.DnsResolver.FLAG_NO_RETRY,
                         Runnable::run, cancel, new android.net.DnsResolver.Callback<byte[]>() {
                             @Override public void onAnswer(byte[] answer, int rcode) {
-                                ctx.rawSuccess(answer);
-                                done.countDown();
+                                if (!complete.compareAndSet(false, true)) return;
+                                try { ctx.rawSuccess(answer); } finally { done.countDown(); }
                             }
                             @Override public void onError(android.net.DnsResolver.DnsException error) {
-                                if (error.getCause() instanceof android.system.ErrnoException) {
-                                    ctx.errnoCode(((android.system.ErrnoException) error.getCause()).errno);
-                                } else {
-                                    ctx.errorCode(error.code);
-                                }
-                                done.countDown();
+                                if (!complete.compareAndSet(false, true)) return;
+                                try {
+                                    if (error.getCause() instanceof android.system.ErrnoException) {
+                                        ctx.errnoCode(((android.system.ErrnoException) error.getCause()).errno);
+                                    } else {
+                                        ctx.errorCode(error.code);
+                                    }
+                                } finally { done.countDown(); }
                             }
                         });
-                done.await();
+                if (!done.await(8, java.util.concurrent.TimeUnit.SECONDS)) {
+                    if (complete.compareAndSet(false, true)) {
+                        cancel.cancel();
+                        ctx.errnoCode(android.system.OsConstants.ETIMEDOUT);
+                    } else {
+                        done.await();
+                    }
+                }
             }
 
             @Override public void lookup(io.nekohasekai.libbox.ExchangeContext ctx, String network, String domain) throws Exception {
@@ -316,7 +413,14 @@ final class LibboxPlatform implements PlatformInterface {
 
     private Network currentNetwork() {
         Network network = defaultNetwork;
-        return network != null || connectivity == null ? network : connectivity.getActiveNetwork();
+        return blocked ? null : network != null ? network : physicalNetwork();
+    }
+
+    private Network physicalNetwork() {
+        if (connectivity == null) return null;
+        Network active = connectivity.getActiveNetwork();
+        NetworkCapabilities caps = active == null ? null : connectivity.getNetworkCapabilities(active);
+        return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ? active : null;
     }
     /**
      * Lets sing-box match package_name rules. Android only answers this for
@@ -342,7 +446,7 @@ final class LibboxPlatform implements PlatformInterface {
     }
 
     @Override public WIFIState readWIFIState() {
-        String ssid = SsidResolver.currentSsid(service);
+        String ssid = currentSsid();
         String verdict = ssid.startsWith("<") ? "讀不到（" + ssid + "）"
                 : PolicyStore.load(service).directSsids.contains(ssid.trim()) ? "命中 Wi-Fi 例外" : "非例外 Wi-Fi";
         if (!verdict.equals(lastWifiVerdict)) {

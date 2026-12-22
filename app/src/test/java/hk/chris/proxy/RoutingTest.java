@@ -32,6 +32,47 @@ public class RoutingTest {
                 new LinkedHashSet<>(), new LinkedHashSet<>(Arrays.asList(blocked)), "");
     }
 
+    @Test public void adFilterRespectsFirstOutboundAndFinal() throws Exception {
+        Policy base = policy("ads.example");
+        Policy proxyOnly = new Policy(base.mode, base.directSsids, base.directDomains, base.proxyDomains,
+                base.blockedDomains, "", Policy.AdScope.PROXY_ONLY);
+        List<RouteRule> entries = Arrays.asList(
+                new RouteRule(RouteRule.Match.PACKAGE, "app.direct", RouteRule.TARGET_DIRECT),
+                new RouteRule(RouteRule.Match.PORT, "443", RouteRule.nodeTarget(NODE_A.id())),
+                new RouteRule(RouteRule.Match.DOMAIN, "deny.example", RouteRule.TARGET_BLOCK));
+        for (String fallback : Arrays.asList(RouteRule.TARGET_DIRECT, RouteRule.TARGET_PROXY)) {
+            Routing routing = new Routing(Routing.Mode.RULE, entries, fallback);
+            JSONObject config = new JSONObject(SingBoxConfig.build(Arrays.asList(NODE_A), NODE_A, proxyOnly, routing));
+            JSONObject route = config.getJSONObject("route");
+            JSONArray rules = route.getJSONArray("rules");
+            assertEquals("ads.example", route.getJSONArray("rule_set").getJSONObject(0).getJSONArray("rules")
+                    .getJSONObject(0).getJSONArray("domain_suffix").getString(0));
+            assertEquals("direct", rules.getJSONObject(3).getString("outbound"));
+            JSONObject guard = rules.getJSONObject(4);
+            assertEquals("and", guard.getString("mode"));
+            assertEquals("reject", guard.getString("action"));
+            assertEquals(443, guard.getJSONArray("rules").getJSONObject(0).getJSONArray("port").getInt(0));
+            assertEquals("ad-domains", guard.getJSONArray("rules").getJSONObject(1).getString("rule_set"));
+            assertEquals("node-" + NODE_A.id(), rules.getJSONObject(5).getString("outbound"));
+            assertEquals("reject", rules.getJSONObject(6).getString("action"));
+            if (RouteRule.TARGET_PROXY.equals(fallback)) {
+                assertEquals("ad-domains", rules.getJSONObject(7).getString("rule_set"));
+                assertEquals("reject", rules.getJSONObject(7).getString("action"));
+            } else assertEquals(7, rules.length());
+        }
+    }
+
+    @Test public void pausedAdFilterKeepsUserBlockRule() throws Exception {
+        Policy base = policy("ads.example");
+        Policy paused = new Policy(base.mode, base.directSsids, base.directDomains, base.proxyDomains,
+                base.blockedDomains, "", Policy.AdScope.OFF);
+        Routing routing = new Routing(Routing.Mode.RULE, Arrays.asList(
+                new RouteRule(RouteRule.Match.DOMAIN, "deny.example", RouteRule.TARGET_BLOCK)), RouteRule.TARGET_PROXY);
+        JSONObject config = new JSONObject(SingBoxConfig.build(Arrays.asList(NODE_A), NODE_A, paused, routing));
+        assertFalse(config.toString().contains("ads.example"));
+        assertEquals("reject", config.getJSONObject("route").getJSONArray("rules").getJSONObject(3).getString("action"));
+    }
+
     @Test public void ruleValuesAreNormalizedAndValidated() {
         assertEquals("example.com", new RouteRule(RouteRule.Match.DOMAIN_SUFFIX, " https://Example.com/x ", "DIRECT").value);
         assertEquals("10.0.0.1/32", new RouteRule(RouteRule.Match.IP_CIDR, "10.0.0.1", "DIRECT").value);
@@ -235,8 +276,8 @@ public class RoutingTest {
         JSONObject hy2 = SingBoxConfig.hy2("hy2://p%40ss@h.example.net:443,20000-30000/?sni=s.example.net"
                 + "&insecure=1&obfs=salamander&obfs-password=ob&alpn=h3&upmbps=50#Label", "t");
         assertEquals("p@ss", hy2.getString("password"));
-        assertEquals(443, hy2.getInt("server_port"));
-        assertEquals("20000:30000", hy2.getJSONArray("server_ports").getString(0));
+        assertFalse(hy2.has("server_port"));
+        assertEquals("[\"443:443\",\"20000:30000\"]", hy2.getJSONArray("server_ports").toString());
         assertEquals("salamander", hy2.getJSONObject("obfs").getString("type"));
         assertEquals("ob", hy2.getJSONObject("obfs").getString("password"));
         assertEquals(50, hy2.getInt("up_mbps"));
@@ -244,6 +285,49 @@ public class RoutingTest {
         assertEquals("s.example.net", tls.getString("server_name"));
         assertTrue(tls.getBoolean("insecure"));
         assertEquals("h3", tls.getJSONArray("alpn").getString(0));
+    }
+
+    @Test public void hysteria2PreservesPasswordPlusAndDecodesEscapesOnce() throws Exception {
+        JSONObject node = SingBoxConfig.hy2("hy2://a+b%2Bc%20d%252B@example.test", "test");
+        assertEquals("a+b+c d%2B", node.getString("password"));
+        assertEquals(443, node.getInt("server_port"));
+        assertFalse(node.has("server_ports"));
+    }
+
+    @Test public void hysteria2KeepsInlinePortsAndHonorsSeparateHoppingList() throws Exception {
+        JSONObject inline = SingBoxConfig.hy2("hy2://test@[2001:db8::1]:8000-8002,443,8443", "test");
+        assertEquals("[\"8000:8002\",\"443:443\",\"8443:8443\"]", inline.getJSONArray("server_ports").toString());
+        JSONObject separate = SingBoxConfig.hy2("hy2://test@example.test:443/?mport=8000-8002,8443&hop-interval=12", "test");
+        assertFalse(separate.has("server_port"));
+        assertEquals("[\"8000:8002\",\"8443:8443\"]", separate.getJSONArray("server_ports").toString());
+        assertEquals("12s", separate.getString("hop_interval"));
+    }
+
+    @Test public void hysteria2RejectsUnsupportedCertificatePinEvenWithInsecureFlag() {
+        String pin = "00".repeat(32);
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> SingBoxConfig.hy2("hy2://test@example.test:443/?insecure=1&pinSHA256=" + pin, "test"));
+        assertTrue(error.getMessage().contains("pinSHA256"));
+    }
+
+    @Test public void hysteria2RejectsInvalidPortRanges() {
+        for (String ports : new String[]{"0", "65536", "5000-4999", "443,8000-", "443,70000"}) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> SingBoxConfig.hy2("hy2://test@example.test:" + ports, "test"));
+        }
+    }
+
+    @Test public void hysteria2UsesSuppliedAuthorityAndKeepsVerificationEnabled() throws Exception {
+        byte[] pem;
+        try (java.io.InputStream in = getClass().getResourceAsStream("/example-test-ca.pem")) {
+            pem = in.readAllBytes();
+        }
+        String encoded = java.net.URLEncoder.encode(java.util.Base64.getEncoder().encodeToString(pem), "UTF-8");
+        JSONObject tls = SingBoxConfig.hy2("hy2://test@example.test/?insecure=1&ca=" + encoded, "test").getJSONObject("tls");
+        assertFalse(tls.getBoolean("insecure"));
+        assertEquals(new String(pem, java.nio.charset.StandardCharsets.UTF_8), tls.getString("certificate"));
+        assertThrows(java.security.cert.CertificateException.class,
+                () -> SingBoxConfig.hy2("hy2://test@example.test/?insecure=1&ca=bm90LWEtY2VydA%3D%3D", "test"));
     }
 
     @Test public void hysteria2WithoutOptionsKeepsDefaults() throws Exception {
@@ -299,11 +383,11 @@ public class RoutingTest {
 
     @Test public void vlessAllowInsecureSkipsCertificateCheck() throws Exception {
         ProxyProfile node = ProxyProfileParser.parse("vless://11111111-2222-3333-4444-555555555555@v.example:443"
-                + "?encryption=none&flow=xtls-rprx-vision&security=tls&sni=update.microsoft.com&type=tcp&allowInsecure=1#J");
+                + "?encryption=none&flow=xtls-rprx-vision&security=tls&sni=tls.example.org&type=tcp&allowInsecure=1#J");
         JSONObject vless = find(new JSONObject(SingBoxConfig.buildTestConfig(Arrays.asList(node))).getJSONArray("outbounds"),
                 "node-" + node.id());
         assertTrue(vless.getJSONObject("tls").getBoolean("insecure"));
-        assertEquals("update.microsoft.com", vless.getJSONObject("tls").getString("server_name"));
+        assertEquals("tls.example.org", vless.getJSONObject("tls").getString("server_name"));
         assertEquals("xtls-rprx-vision", vless.getString("flow"));
     }
 

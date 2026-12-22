@@ -1,0 +1,7 @@
+<resources>
+    <item type="id" name="tab_home" />
+    <item type="id" name="tab_nodes" />
+    <item type="id" name="tab_rules" />
+    <item type="id" name="tab_logs" />
+    <item type="id" name="tab_settings" />
+</resources>

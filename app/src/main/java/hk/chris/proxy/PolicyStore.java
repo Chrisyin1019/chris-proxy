@@ -26,7 +26,8 @@ public final class PolicyStore {
             mode = Policy.Mode.PROXY_BLACKLIST;
         }
         return new Policy(mode, readSet(p, SSIDS), readSet(p, DIRECT),
-                readSet(p, PROXY), readSet(p, BLOCKED), p.getString(PRIVATE_DNS, ""));
+                readSet(p, PROXY), readSet(p, BLOCKED), p.getString(PRIVATE_DNS, ""),
+                Policy.AdScope.parse(p.getString("ad_scope", "")));
     }
 
     public static void save(Context context, Policy policy) {
@@ -36,6 +37,7 @@ public final class PolicyStore {
                 .putString(DIRECT, join(policy.directDomains))
                 .putString(PROXY, join(policy.proxyDomains))
                 .putString(BLOCKED, join(policy.blockedDomains))
+                .putString("ad_scope", policy.adScope.name())
                 .putString(PRIVATE_DNS, policy.privateDns)
                 .apply();
     }

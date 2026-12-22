@@ -145,8 +145,12 @@ final class TransferCrypto {
     }
 
     static byte[] readFrame(DataInputStream in) throws IOException {
+        return readFrame(in, MAX_FRAME);
+    }
+
+    static byte[] readFrame(DataInputStream in, int maximum) throws IOException {
         int length = in.readInt();
-        if (length < 0 || length > MAX_FRAME) throw new IOException("封包大小異常");
+        if (length < 0 || length > maximum) throw new IOException("封包大小異常");
         byte[] data = new byte[length];
         in.readFully(data);
         return data;

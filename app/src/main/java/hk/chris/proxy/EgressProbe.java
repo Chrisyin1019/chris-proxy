@@ -1,29 +1,22 @@
 package hk.chris.proxy;
 
-import android.content.Context;
 
 import java.io.ByteArrayOutputStream;
-import java.io.DataInputStream;
-import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.RandomAccessFile;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import javax.net.ssl.SSLSocket;
+import org.json.JSONObject;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/**
- * Finds the real public exit of normal traffic. While the VPN runs, the probe
- * goes through the core's loopback-only SOCKS inbound, so it follows exactly
- * the same rules as other apps (Wi-Fi exceptions, FINAL, …); the core log then
- * tells which outbound actually carried it. Without the VPN it goes direct.
- */
+/** Explicit exit lookup, using the same pinned inlet as the current verified path. */
 final class EgressProbe {
-    static final String HOST = "ip-api.com";
-    static final String PATH = "/line/?fields=status,query,country,city,isp&lang=zh-CN";
+    static final String HOST = "ipinfo.io";
+    static final String PATH = "/json";
     private static final Pattern ID = Pattern.compile("\\[(\\d+) ");
 
     private EgressProbe() {}
@@ -31,92 +24,56 @@ final class EgressProbe {
     static final class Result {
         String ip = "";
         String place = "";
-        /** "直連", "經由 <節點>", or "" when unknown. */
-        String route = "";
         String error = "";
         final long time = System.currentTimeMillis();
     }
 
-    static Result run(Context context) {
+    static Result run(ProxyVpnService.State expected) {
         Result result = new Result();
-        int port = ProxyVpnService.probePort();
-        try {
-            String body = port > 0
-                    ? viaSocks(port, ProxyVpnService.probeUser(), ProxyVpnService.probePassword())
-                    : direct();
-            String[] lines = body.trim().split("\\R");
-            if (lines.length < 2 || !"success".equals(lines[0].trim())) throw new IllegalStateException("查詢服務沒有回應");
-            parseBody(lines, result);
-            result.route = port > 0 ? routeFromCoreLog(context) : "未連線（直接出口）";
+        ProbePlan plan = ProxyVpnService.probePlan();
+        boolean wifi = ProxyVpnService.wifiBypass();
+        try (Socket socket = new Socket(java.net.Proxy.NO_PROXY)) {
+            if (ProxyVpnService.state() != expected || !canProbe(expected, plan == null ? 0 : plan.port)) {
+                throw new IllegalStateException("連線切換中或檢測入口尚未就緒");
+            }
+            if (plan != null) {
+                new SocksProbe().tunnel(socket, plan, wifi, HOST, 8000);
+            } else {
+                socket.connect(new InetSocketAddress(HOST, 443), 8000);
+                socket.setSoTimeout(8000);
+            }
+            try (SSLSocket tls = SocksProbe.secure(socket, HOST)) {
+                parseBody(httpGet(tls), result);
+            }
         } catch (Exception e) {
-            result.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            result.error = e.getClass().getSimpleName();
         }
         return result;
     }
 
-    /** ip-api returns fields in its own order; pick the address by shape, the rest is place/ISP. */
-    static void parseBody(String[] lines, Result result) {
-        StringBuilder place = new StringBuilder();
-        for (int i = 1; i < lines.length; i++) {
-            String part = lines[i].trim();
-            if (part.isEmpty()) continue;
-            if (result.ip.isEmpty() && (part.matches("\\d{1,3}(\\.\\d{1,3}){3}") || part.matches("[0-9a-fA-F:]+:[0-9a-fA-F:]*"))) {
-                result.ip = part;
-                continue;
-            }
-            if (place.length() > 0) place.append(" · ");
-            place.append(part);
-        }
-        result.place = place.toString();
+    static boolean canProbe(ProxyVpnService.State state, int port) {
+        if (state == ProxyVpnService.State.RUNNING) return port > 0;
+        return port == 0 && state == ProxyVpnService.State.STOPPED;
     }
 
-    private static String direct() throws Exception {
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(HOST, 80), 8000);
-            socket.setSoTimeout(8000);
-            return httpGet(socket);
+    static void parseBody(String body, Result result) throws Exception {
+        JSONObject data = new JSONObject(body);
+        String ip = data.getString("ip");
+        if (!(ip.matches("\\d{1,3}(\\.\\d{1,3}){3}") || ip.matches("[a-fA-F0-9:]*:[a-fA-F0-9:]+"))) {
+            throw new IllegalStateException("查詢服務未提供有效 IP");
         }
+        java.util.List<String> place = new java.util.ArrayList<>();
+        for (String key : new String[]{"country", "city", "org"}) {
+            String value = data.optString(key).trim();
+            if (!value.isEmpty()) place.add(value);
+        }
+        result.ip = ip;
+        result.place = String.join(" · ", place);
     }
 
-    /** Minimal SOCKS5 client with username/password auth (RFC 1928/1929). */
-    static String viaSocks(int port, String user, String password) throws Exception {
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress("127.0.0.1", port), 3000);
-            socket.setSoTimeout(10000);
-            OutputStream out = socket.getOutputStream();
-            DataInputStream in = new DataInputStream(socket.getInputStream());
-            out.write(new byte[]{5, 1, 2});
-            if (in.readByte() != 5 || in.readByte() != 2) throw new IllegalStateException("檢測入口拒絕");
-            byte[] u = user.getBytes(StandardCharsets.UTF_8);
-            byte[] p = password.getBytes(StandardCharsets.UTF_8);
-            ByteArrayOutputStream auth = new ByteArrayOutputStream();
-            auth.write(1);
-            auth.write(u.length);
-            auth.write(u);
-            auth.write(p.length);
-            auth.write(p);
-            out.write(auth.toByteArray());
-            in.readByte();
-            if (in.readByte() != 0) throw new IllegalStateException("檢測入口驗證失敗");
-            byte[] host = HOST.getBytes(StandardCharsets.US_ASCII);
-            ByteArrayOutputStream connect = new ByteArrayOutputStream();
-            connect.write(new byte[]{5, 1, 0, 3, (byte) host.length});
-            connect.write(host);
-            connect.write(new byte[]{0, 80});
-            out.write(connect.toByteArray());
-            in.readByte();
-            if (in.readByte() != 0) throw new IllegalStateException("出口連線失敗");
-            in.readByte();
-            int type = in.readByte();
-            int skip = type == 1 ? 4 : type == 4 ? 16 : in.readUnsignedByte();
-            in.readFully(new byte[skip + 2]);
-            return httpGet(socket);
-        }
-    }
-
-    private static String httpGet(Socket socket) throws Exception {
+    private static String httpGet(SSLSocket socket) throws Exception {
         OutputStream out = socket.getOutputStream();
-        out.write(("GET " + PATH + " HTTP/1.1\r\nHost: " + HOST + "\r\nUser-Agent: ChrisProxy\r\nConnection: close\r\n\r\n")
+        out.write(("GET " + PATH + " HTTP/1.0\r\nHost: " + HOST + "\r\nUser-Agent: ChrisProxy\r\nConnection: close\r\n\r\n")
                 .getBytes(StandardCharsets.US_ASCII));
         out.flush();
         InputStream in = socket.getInputStream();
@@ -131,22 +88,6 @@ final class EgressProbe {
             throw new IllegalStateException(response.substring(0, Math.min(response.indexOf('\r'), 40)));
         }
         return response.substring(split + 4);
-    }
-
-    /** Which outbound carried the last probe connection, read from the core log. */
-    static String routeFromCoreLog(Context context) throws Exception {
-        Thread.sleep(300);
-        File file = new File(context.getFilesDir(), "logs/core.log");
-        if (!file.exists()) return "";
-        String tail;
-        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
-            long start = Math.max(0, raf.length() - 256 * 1024);
-            byte[] data = new byte[(int) (raf.length() - start)];
-            raf.seek(start);
-            raf.readFully(data);
-            tail = new String(data, StandardCharsets.UTF_8);
-        }
-        return routeFromLog(tail, ProxyProfileStore.load(context));
     }
 
     /** Pure parser, unit-tested: finds the probe connection id and its outbound. */

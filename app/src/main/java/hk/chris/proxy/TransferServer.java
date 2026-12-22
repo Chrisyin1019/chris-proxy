@@ -40,6 +40,12 @@ public final class TransferServer {
         void onFailed(String reason);
     }
 
+    private static final int HELLO_TIMEOUT_MS = 5000;
+    private static final int MAX_PENDING = 4;
+    private final java.util.Set<Socket> pending = new java.util.HashSet<>();
+    private final java.util.concurrent.ScheduledThreadPoolExecutor timers =
+            new java.util.concurrent.ScheduledThreadPoolExecutor(1);
+
     private final Supplier<String> bundle;
     private final Listener listener;
     private volatile String deviceName = "";
@@ -52,6 +58,7 @@ public final class TransferServer {
     private volatile boolean finished;
 
     public TransferServer(Supplier<String> bundle, Listener listener) {
+        timers.setRemoveOnCancelPolicy(true);
         this.bundle = bundle;
         this.listener = listener;
     }
@@ -80,50 +87,72 @@ public final class TransferServer {
 
     public void reject() { if (decided.compareAndSet(false, true)) decision.offer(false); }
 
-    public void close() {
+    public synchronized void close() {
         finished = true;
         decision.offer(false);
         closeQuietly(client);
+        stopAccepting();
+    }
+
+    private synchronized void stopAccepting() {
         try { if (server != null) server.close(); } catch (Exception ignored) {}
+        for (Socket socket : pending) closeQuietly(socket);
+        timers.shutdownNow();
     }
 
     private void run(KeyPair keys, byte[] publicKey, byte[] token) {
-        long deadline = System.currentTimeMillis() + SESSION_MILLIS;
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SESSION_MILLIS);
         try {
-            while (!finished) {
-                Socket socket;
-                try {
-                    socket = server.accept();
-                } catch (SocketTimeoutException e) {
-                    fail("轉移已逾時，請重新開始");
-                    return;
+            while (!finished && client == null) {
+                long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                if (remaining <= 0) throw new SocketTimeoutException();
+                server.setSoTimeout((int) remaining);
+                Socket socket = server.accept();
+                synchronized (this) {
+                    if (finished || client != null || pending.size() >= MAX_PENDING) {
+                        closeQuietly(socket);
+                        continue;
+                    }
+                    pending.add(socket);
+                    java.util.concurrent.ScheduledFuture<?> timeout = timers.schedule(
+                            () -> expireHello(socket), Math.min(HELLO_TIMEOUT_MS, remaining), TimeUnit.MILLISECONDS);
+                    Thread worker = new Thread(() -> handleHello(socket, keys, publicKey, token, timeout), "transfer-hello");
+                    worker.setDaemon(true);
+                    worker.start();
                 }
-                socket.setSoTimeout((int) Math.max(1000, deadline - System.currentTimeMillis()));
-                DataInputStream in = new DataInputStream(socket.getInputStream());
-                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
-                JSONObject hello;
-                try {
-                    hello = new JSONObject(new String(TransferCrypto.readFrame(in), StandardCharsets.UTF_8));
-                } catch (Exception e) {
-                    closeQuietly(socket);
-                    continue;
-                }
-                byte[] offered = unb64(hello.optString("s"));
-                if (!"hello".equals(hello.optString("t")) || !MessageDigest.isEqual(offered, token)) {
-                    // Wrong or missing token: drop it and keep waiting for the real phone.
-                    closeQuietly(socket);
-                    continue;
-                }
-                // Bound: stop accepting anyone else for this session.
-                client = socket;
-                server.close();
-                serve(keys, publicKey, token, hello, in, out);
-                return;
             }
         } catch (Exception e) {
-            if (!finished) fail("連線中斷");
+            synchronized (this) {
+                if (!finished && client == null) fail(e instanceof SocketTimeoutException ? "轉移已逾時，請重新開始" : "連線中斷");
+            }
         } finally {
-            closeQuietly(client);
+            stopAccepting();
+        }
+    }
+
+    private synchronized void expireHello(Socket socket) {
+        if (pending.contains(socket)) closeQuietly(socket);
+    }
+
+    private void handleHello(Socket socket, KeyPair keys, byte[] publicKey, byte[] token,
+                             java.util.concurrent.ScheduledFuture<?> timeout) {
+        try (Socket connection = socket) {
+            DataInputStream in = new DataInputStream(connection.getInputStream());
+            JSONObject hello = new JSONObject(new String(TransferCrypto.readFrame(in, 4096), StandardCharsets.UTF_8));
+            if (!"hello".equals(hello.optString("t")) || !MessageDigest.isEqual(unb64(hello.optString("s")), token)) return;
+            synchronized (this) {
+                if (finished || client != null || socket.isClosed() || server.isClosed()) return;
+                pending.remove(socket);
+                client = socket;
+                stopAccepting();
+            }
+            connection.setSoTimeout((int) SESSION_MILLIS);
+            serve(keys, publicKey, token, hello, in, new DataOutputStream(connection.getOutputStream()));
+        } catch (Exception e) {
+            if (client == socket && !finished) fail("連線中斷");
+        } finally {
+            timeout.cancel(false);
+            synchronized (this) { pending.remove(socket); }
         }
     }
 

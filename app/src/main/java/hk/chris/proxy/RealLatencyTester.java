@@ -61,57 +61,75 @@ final class RealLatencyTester {
         running = true;
         Context app = context.getApplicationContext();
         new Thread(() -> {
-            Map<String, Integer> delays = new HashMap<>();
-            Map<String, String> reasons = new HashMap<>();
-            String error = null;
-            CommandServer temporary = null;
-            CommandClient client = null;
-            try {
-                LibboxRuntime.ensureSetup(app);
-                if (ProxyVpnService.state() != ProxyVpnService.State.RUNNING) {
-                    temporary = new CommandServer(new ProxyCommandHandler(app, () -> {}, () -> {}),
-                            new LibboxPlatform(app, null));
-                    temporary.start();
-                    String testConfig = SingBoxConfig.buildTestConfig(profiles);
-                    temporary.startOrReloadService(testConfig, new OverrideOptions());
+            if (ProxyVpnService.state() == ProxyVpnService.State.RUNNING) {
+                runTest(app, profiles, callback, false);
+            } else {
+                synchronized (LibboxRuntime.SOCKET_OWNER) {
+                    runTest(app, profiles, callback, temporaryAllowed());
                 }
-                Groups groups = new Groups();
-                CommandClientOptions options = new CommandClientOptions();
-                options.addCommand(Libbox.CommandGroup);
-                options.addCommand(Libbox.CommandLog);
-                options.setStatusInterval(500_000_000L);
-                client = new CommandClient(groups, options);
-                client.connect();
-                if (!groups.first.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("核心沒有回應");
-                Map<String, Long> before = groups.times();
-                client.urlTest(SingBoxConfig.PROXY);
-                long deadline = System.currentTimeMillis() + TIMEOUT_MS;
-                while (System.currentTimeMillis() < deadline) {
-                    Thread.sleep(300);
-                    if (groups.allChangedSince(before, profiles)) break;
-                }
-                for (ProxyProfile p : profiles) {
-                    String tag = SingBoxConfig.nodeTag(p.id());
-                    Long time = groups.time.get(tag);
-                    Integer delay = groups.delay.get(tag);
-                    boolean fresh = time != null && !time.equals(before.get(tag));
-                    delays.put(p.id(), fresh && delay != null && delay > 0 ? delay : -1);
-                    String why = groups.reasons.get(tag);
-                    if (why != null) reasons.put(p.id(), why);
-                }
-                AppLogger.log(app, "INFO", "真實延遲測試完成，節點=" + profiles.size()
-                        + (temporary != null ? "（暫時測試核心）" : "（連線中的核心）"));
-            } catch (Exception e) {
-                error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                AppLogger.log(app, "WARN", "真實延遲測試失敗=" + error);
-            } finally {
-                try { if (client != null) client.disconnect(); } catch (Exception ignored) {}
-                try { if (temporary != null) temporary.closeService(); } catch (Exception ignored) {}
-                try { if (temporary != null) temporary.close(); } catch (Exception ignored) {}
-                running = false;
             }
-            callback.done(delays, reasons, error);
         }, "real-latency").start();
+    }
+
+    private static void runTest(Context app, List<ProxyProfile> profiles, Callback callback, boolean offline) {
+        Map<String, Integer> delays = new HashMap<>();
+        Map<String, String> reasons = new HashMap<>();
+        String error = null;
+        CommandServer temporary = null;
+        CommandClient client = null;
+        try {
+            LibboxRuntime.ensureSetup(app);
+            if (offline) {
+                temporary = new CommandServer(new ProxyCommandHandler(app, () -> {}, () -> {}),
+                        new LibboxPlatform(app, null));
+                temporary.start();
+                String testConfig = SingBoxConfig.buildTestConfig(profiles);
+                temporary.startOrReloadService(testConfig, new OverrideOptions());
+            } else if (ProxyVpnService.state() != ProxyVpnService.State.RUNNING) {
+                throw new IllegalStateException("請等 VPN 完成連線或停止後再測試");
+            }
+            Groups groups = new Groups();
+            CommandClientOptions options = new CommandClientOptions();
+            options.addCommand(Libbox.CommandGroup);
+            options.addCommand(Libbox.CommandLog);
+            options.setStatusInterval(500_000_000L);
+            client = new CommandClient(groups, options);
+            client.connect();
+            if (!groups.first.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("核心沒有回應");
+            Map<String, Long> before = groups.times();
+            client.urlTest(SingBoxConfig.PROXY);
+            long deadline = System.currentTimeMillis() + TIMEOUT_MS;
+            while (System.currentTimeMillis() < deadline) {
+                Thread.sleep(300);
+                if (offline ? !temporaryAllowed() : ProxyVpnService.state() != ProxyVpnService.State.RUNNING) break;
+                if (groups.allChangedSince(before, profiles)) break;
+            }
+            for (ProxyProfile p : profiles) {
+                String tag = SingBoxConfig.nodeTag(p.id());
+                Long time = groups.time.get(tag);
+                Integer delay = groups.delay.get(tag);
+                boolean fresh = time != null && !time.equals(before.get(tag));
+                delays.put(p.id(), fresh && delay != null && delay > 0 ? delay : -1);
+                String why = groups.reasons.get(tag);
+                if (why != null) reasons.put(p.id(), why);
+            }
+            AppLogger.log(app, "INFO", "真實延遲測試完成，節點=" + profiles.size()
+                    + (temporary != null ? "（暫時測試核心）" : "（連線中的核心）"));
+        } catch (Exception e) {
+            error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            AppLogger.log(app, "WARN", "真實延遲測試失敗=" + error);
+        } finally {
+            try { if (client != null) client.disconnect(); } catch (Exception ignored) {}
+            try { if (temporary != null) temporary.closeService(); } catch (Exception ignored) {}
+            try { if (temporary != null) temporary.close(); } catch (Exception ignored) {}
+            running = false;
+        }
+        callback.done(delays, reasons, error);
+    }
+
+    private static boolean temporaryAllowed() {
+        ProxyVpnService.State state = ProxyVpnService.state();
+        return state == ProxyVpnService.State.STOPPED || state == ProxyVpnService.State.FAILED;
     }
 
     /** Collects the latest URL-test delay and time of every member of the "proxy" group. */

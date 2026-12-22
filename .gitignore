@@ -18,3 +18,14 @@ app/keys/*
 .claude/settings.local.json
 .DS_Store
 captures/
+
+# Private build inputs and local distribution files
+release/
+*.p12
+*.pfx
+*.key
+*-keystore.properties
+*.local.properties
+.env
+.env.*
+*.apk.idsig

@@ -165,7 +165,7 @@ public final class RoutingStore {
         Routing routing = Routing.fromLegacy(legacy);
         writeCurrent(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE), routing, 1L, new ArrayList<>());
         PolicyStore.save(context, new Policy(legacy.mode, legacy.directSsids,
-                new LinkedHashSet<>(), new LinkedHashSet<>(), legacy.blockedDomains, legacy.privateDns));
+                new LinkedHashSet<>(), new LinkedHashSet<>(), legacy.blockedDomains, legacy.privateDns, legacy.adScope));
         if (!routing.rules.isEmpty()) {
             AppLogger.log(context, "INFO", "舊版白名單/黑名單已轉為分流規則，條數=" + routing.rules.size());
         }

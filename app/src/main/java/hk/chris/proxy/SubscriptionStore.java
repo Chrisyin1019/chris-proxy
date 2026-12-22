@@ -84,6 +84,14 @@ public final class SubscriptionStore {
     }
 
     public static synchronized List<Subscription> list(Context context) {
+        try {
+            return readSubscriptions(context);
+        } catch (IllegalStateException e) {
+            return new ArrayList<>();
+        }
+    }
+
+    static synchronized List<Subscription> readSubscriptions(Context context) {
         ArrayList<Subscription> result = new ArrayList<>();
         try {
             JSONArray array = new JSONArray(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "[]"));
@@ -96,12 +104,13 @@ public final class SubscriptionStore {
                         ProxyProfileStore.unseal(o.optString("url")), o.optLong("updatedAt"), o.optString("error"), ids));
             }
         } catch (Exception e) {
-            AppLogger.log(context, "WARN", "訂閱清單無法讀取=" + e.getClass().getSimpleName());
+            throw new IllegalStateException("無法讀取已加密訂閱，已保留原資料", e);
         }
         return result;
     }
 
     static synchronized void saveAll(Context context, List<Subscription> subs) {
+        readSubscriptions(context);
         JSONArray array = new JSONArray();
         try {
             for (Subscription sub : subs) {
@@ -118,14 +127,14 @@ public final class SubscriptionStore {
     public static Subscription add(Context context, String name, String url) {
         String id = TransferServer.b64(TransferCrypto.random(6)).toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "x");
         Subscription sub = new Subscription(id, name, url.trim(), 0, "", new ArrayList<>());
-        List<Subscription> subs = list(context);
+        List<Subscription> subs = readSubscriptions(context);
         subs.add(sub);
         saveAll(context, subs);
         return sub;
     }
 
     public static void rename(Context context, String id, String name) {
-        List<Subscription> subs = list(context);
+        List<Subscription> subs = readSubscriptions(context);
         for (int i = 0; i < subs.size(); i++) {
             Subscription s = subs.get(i);
             if (s.id.equals(id)) subs.set(i, new Subscription(s.id, name, s.url, s.updatedAt, s.error, s.nodeIds));
@@ -135,13 +144,13 @@ public final class SubscriptionStore {
 
     /** Removes the subscription and, if asked, the nodes it contributed. */
     public static void delete(Context context, String id, boolean removeNodes) {
-        List<Subscription> subs = list(context);
+        List<Subscription> subs = readSubscriptions(context);
         Subscription target = null;
         for (Subscription s : subs) if (s.id.equals(id)) target = s;
         if (target == null) return;
         subs.remove(target);
-        saveAll(context, subs);
         if (removeNodes) replaceNodes(context, target.id, target.nodeIds, new ArrayList<>(), subs);
+        saveAll(context, subs);
     }
 
     /** Which subscription a node came from, or null for manual nodes. */
@@ -169,7 +178,7 @@ public final class SubscriptionStore {
                         ? "只有不支援的節點類型（" + parsed.unsupported + " 個）" : "訂閱內容沒有節點");
             }
             synchronized (SubscriptionStore.class) {
-                List<Subscription> subs = list(context);
+                List<Subscription> subs = readSubscriptions(context);
                 int[] counts = replaceNodes(context, sub.id, ownedIds(subs, sub.id), parsed.nodes, subs);
                 outcome.added = counts[0];
                 outcome.removed = counts[1];
@@ -188,12 +197,22 @@ public final class SubscriptionStore {
                     + " 新增=" + outcome.added + " 移除=" + outcome.removed + " 不支援=" + outcome.unsupported);
         } catch (Exception e) {
             outcome.error = e instanceof java.io.IOException && e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            List<Subscription> subs = list(context);
+            List<Subscription> subs;
+            try {
+                subs = readSubscriptions(context);
+            } catch (IllegalStateException unavailable) {
+                outcome.error = unavailable.getMessage();
+                return outcome;
+            }
             for (int i = 0; i < subs.size(); i++) {
                 Subscription s = subs.get(i);
                 if (s.id.equals(sub.id)) subs.set(i, new Subscription(s.id, s.name, s.url, s.updatedAt, outcome.error, s.nodeIds));
             }
-            saveAll(context, subs);
+            try {
+                saveAll(context, subs);
+            } catch (IllegalStateException unavailable) {
+                outcome.error = unavailable.getMessage();
+            }
             AppLogger.log(context, "WARN", "訂閱更新失敗=" + sub.id + " " + outcome.error);
         }
         return outcome;
@@ -214,7 +233,7 @@ public final class SubscriptionStore {
         ArrayList<ProxyProfile> nodes = new ArrayList<>();
         LinkedHashSet<String> present = new LinkedHashSet<>();
         int removed = 0;
-        for (ProxyProfile p : ProxyProfileStore.load(context)) {
+        for (ProxyProfile p : ProxyProfileStore.readProfiles(context)) {
             if (oldIds.contains(p.id()) && !freshIds.contains(p.id()) && !keep.contains(p.id())) { removed++; continue; }
             nodes.add(p);
             present.add(p.id());

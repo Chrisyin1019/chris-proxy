@@ -1,56 +1,33 @@
-# 正式版發布
+# Chris Proxy 正式版建置
 
-## 目前使用的簽章
+公開版預設不指定更新站，只使用 Android 系統信任的 TLS 憑證。請勿把節點、訂閱、內部主機、簽章材料或裝置記錄放入專案。
 
-1.0.0 起以舊版中性代理的金鑰 `app/keys/neutralproxy-debug.keystore`（alias `neutralproxy-debug`）簽 release，憑證 SHA-256：
-`0fc9f8999de850d04d5b4bab0258f905f7be61aae7778a77a0a7c6dfb79beae9`
+## 簽章
 
-- 此 keystore 不進 Git（`.gitignore` 已排除），請另行備份；遺失就無法再覆蓋升級。
-- 它的密碼寫在 `app/build.gradle.kts` 的 debug 設定中，拿到 keystore 檔的人就能簽出可覆蓋安裝的 APK，檔案請妥善保管。
-- **這個檔案不得放進專案資料夾、壓縮包或任何上傳位置。** App 內更新只比對 APK 簽章憑證，金鑰外流等於可推送會被接受的惡意更新。
-- 套件 ID 不同（`hk.chris.proxy` vs `app.neutralproxy.local`），同一把金鑰也不會讓 Chris Proxy 覆蓋舊版，兩者仍是不同 App。
+1. 在專案外建立私人簽章設定檔，僅允許建置帳號讀取。設定 `CHRIS_PROXY_RELEASE_PROPERTIES` 指向該檔案的絕對路徑。
+2. 設定檔需包含 `storeFile`、`storePassword`、`keyAlias`、`keyPassword` 以及 `certificateSha256`。最後一項為預期的簽章憑證 SHA-256，可用 `keytool -list -v` 核對。亦可用 `CHRIS_PROXY_SIGNER_SHA256` 傳入預期指紋。
+3. 使用同一正式簽章與遞增的 versionCode 才能覆蓋安裝。自行建置的不同簽章不能覆蓋原版。建置流程會在缺少設定或憑證不符時停止封裝。
+4. 執行下列指令並核對最終 APK。請使用安裝的建置工具版本。
 
-## 一次性：建立 release 金鑰（若改用新金鑰）
-
-金鑰與密碼放在專案外，與 Chris Secure、ERP App 相同做法；**遺失金鑰就無法再覆蓋升級**，請另行備份。
-
-```bash
-keytool -genkeypair -keystore ~/Android/chris-proxy-release.keystore \
-  -alias chris-proxy -keyalg RSA -keysize 4096 -validity 10000
-```
-
-建立 `~/Android/chris-proxy-release-keystore.properties`（權限 600，不進 Git）：
-
-```properties
-storeFile=$HOME/Android/chris-proxy-release.keystore
-storePassword=…
-keyAlias=chris-proxy
-keyPassword=…
-```
-
-可用環境變數 `CHRIS_PROXY_RELEASE_PROPERTIES` 指向其他位置。找不到此檔時 `assembleRelease` 只產生未簽章 APK。
-
-## 每次發布
-
-1. 調高 `app/build.gradle.kts` 的 `versionCode` 與 `versionName`。
-   公開 APK 預設不帶更新伺服器網址；若要內建網址，只能在建置指令中明確設定 `CHRIS_PROXY_UPDATE_URL` 為可公開的 HTTPS 網址。`local.properties` 及本機更新屬性不會進入 release。
-2. 測試、lint、建置與驗證簽章：
-
-```bash
-./gradlew clean :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
-$ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk
+```sh
+./gradlew :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
+"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk
 sha256sum app/build/outputs/apk/release/app-release.apk
 ```
 
-3. 依 `TESTING.md` 完成實機驗收後才發布。
-4. 更新更新伺服器的 JSON：`versionCode` 必須大於目前安裝版、`url` 與 APK 同主機、`sha256` 用上面算出的值；否則 App 會顯示「已是最新版本」或拒絕下載。
+## 選用的 HTTPS 更新來源
 
-## 從舊版「中性代理」改用 Chris Proxy
+單站可在 App 設定填寫 HTTPS 清單，或建置時明確提供 `CHRIS_PROXY_UPDATE_URL`。預設為空。請勿把帳密或權杖寫入建置變數，這些網址會編入 APK。
 
-舊版 ID 為 `app.neutralproxy.local`，Chris Proxy 是 `hk.chris.proxy`，兩者是不同 App、可同時安裝，資料不會自動搬移：
+雙站需同時提供主站清單與不同的鏡像根目錄，兩者均須公開信任的 HTTPS 憑證。範例使用保留網域。
 
-1. 在舊版「導出節點」，於 Chris Proxy「節點 → 新增節點」貼上。
-2. 分流規則需重新設定或匯入清單。
-3. 確認無誤後解除安裝舊版（兩個 VPN App 同時只能有一個啟用）。
+```sh
+export CHRIS_PROXY_UPDATE_URL=https://updates.example.org/assets/chris-proxy.json
+export CHRIS_PROXY_MIRROR_ROOT=https://mirror.example.org/static/
+```
 
-debug 版為 `hk.chris.proxy.debug`，可與正式版並存。
+主站套件放在主站根目錄，鏡像清單與套件分別放在鏡像根目錄下的 `updates/`、`downloads/`。兩站使用相同檔名 `Chris-Proxy-<版本>.apk` 和相同內容。除 README 所列欄位外，雙站清單還需包含 `platform` 為 `proxy`、`size` 為檔案位元組數、`containsNodeData` 為布林值 false。清單內的套件網址需完全符合該站位置。同版本內容衝突時停止更新。
+
+## 開發版
+
+自行設定 `CHRIS_PROXY_DEV_PASSWORD`，執行 `scripts/generate_debug_keystore.sh` 建立獨立開發用金鑰。建置開發版時使用相同環境變數。請勿將開發金鑰用於正式發布。

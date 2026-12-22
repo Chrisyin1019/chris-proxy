@@ -42,17 +42,14 @@ import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.app.AppCompatDelegate;
-import androidx.core.view.GravityCompat;
-import androidx.drawerlayout.widget.DrawerLayout;
+import com.google.android.material.bottomnavigation.BottomNavigationView;
 
-import com.google.android.material.bottomsheet.BottomSheetDialog;
 
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Calendar;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -60,14 +57,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/**
- * Native UI following the Chris ERP Android client: a left drawer for
- * navigation (settings and a connection light at its foot), a dashboard home
- * ("is it alive?" then "what needs attention?"), three-line list rows that
- * open a detail sheet, and back that closes the drawer before leaving a page.
- * Routing is Surge-style: an ordered rule list where each rule (or shared rule
- * set) names its policy, then FINAL.
- */
+/** Five persistent destinations. Child screens keep their parent tab selected. */
 public final class MainActivity extends AppCompatActivity {
     private static final int REQUEST_PERMISSIONS = 10;
     private static final int REQUEST_VPN = 11;
@@ -85,7 +75,7 @@ public final class MainActivity extends AppCompatActivity {
     private static final String KEY_THEME_MODE = "theme_mode";
     private static final String KEY_DEVICE_NAME = "device_name";
 
-    private enum Screen { HOME, NODES, RULES, RULE_SETS, IMPORT, VOCABULARY, SETTINGS, SSIDS, LOGS, TRANSFER_EXPORT, TRANSFER_IMPORT, SUBSCRIPTIONS }
+    private enum Screen { HOME, NODES, RULES, APPS, RULE_SETS, IMPORT, VOCABULARY, SETTINGS, SSIDS, LOGS, TRANSFER_EXPORT, TRANSFER_IMPORT, SUBSCRIPTIONS }
     private enum ExportStep { WAITING, REQUEST, APPROVED, DONE, FAILED }
     private enum ImportStep { CONNECTING, CHECK, OTP, FAILED }
     private enum CardStyle { PRIMARY, TONAL, WARNING, DANGER, PLAIN }
@@ -93,26 +83,19 @@ public final class MainActivity extends AppCompatActivity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Map<String, String> latency = new HashMap<>();
     private Screen screen = Screen.HOME;
-    private ProxyVpnService.State lastRenderedState;
-    private static final int SHEET_PEEK_DP = 76;
-    private LinearLayout attentionSheet;
-    private com.google.android.material.bottomsheet.BottomSheetBehavior<LinearLayout> sheetBehavior;
-    private TextView sheetSummary;
-    private LinearLayout sheetList;
+    private BottomNavigationView tabs;
+    private ImageButton backButton;
+    private String latencyValue = "未連線";
+    private TextView verifiedLabel;
+    private long renderedVerification;
     private EgressProbe.Result egress;
     private boolean egressRunning;
     private String egressKey = "";
-    private DrawerLayout drawer;
-    private LinearLayout drawerList;
     private LinearLayout page;
     private ScrollView pageScroll;
     private TextView title;
     private ImageButton refreshButton;
-    private TextView latencyLabel;
-    private View connectionLight;
-    private int connectionColor = Color.GRAY;
-    private boolean latencyRunning;
-    private boolean rulesExpanded;
+    private ProxyUpdater updater;
     private Policy policy;
     private Routing routing;
     private VocabularyCodec.Snapshot vocabulary;
@@ -137,13 +120,19 @@ public final class MainActivity extends AppCompatActivity {
 
     private final Runnable statusPoll = new Runnable() {
         @Override public void run() {
-            if (screen == Screen.HOME && lastRenderedState != ProxyVpnService.state()) showHome();
-            if (screen == Screen.HOME && !egressKey.equals(egressContext())) probeEgress(false);
+            if (screen == Screen.HOME && !egressKey.equals(egressContext())) showHome();
+            else if (verifiedLabel != null) {
+                if (ProxyVpnService.stale(android.os.SystemClock.elapsedRealtime())) ProxyVpnService.recheckIfStale(MainActivity.this);
+                else if (renderedVerification != ProxyVpnService.verifiedAt()) {
+                    String value = verifiedText();
+                    verifiedLabel.setText(value);
+                    ((View) verifiedLabel.getParent()).setContentDescription("驗證，" + value);
+                }
+            }
             handler.postDelayed(this, 1000);
         }
     };
 
-    /** Same thresholds as the ERP client: green under 460 ms, amber above, red on failure. */
     private final Runnable latencyTick = new Runnable() {
         @Override public void run() {
             measureLatency();
@@ -157,6 +146,7 @@ public final class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle state) {
         applyThemePreference();
         super.onCreate(state);
+        updater = new ProxyUpdater(this);
         try {
             policy = PolicyStore.load(this);
             routing = RoutingStore.load(this);
@@ -173,7 +163,8 @@ public final class MainActivity extends AppCompatActivity {
             getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
                 @Override public void handleOnBackPressed() { goBack(); }
             });
-            if (!handleExternalIntent(getIntent())) showHome();
+            if (state != null) openTab(state.getInt("tab", R.id.tab_home));
+            else if (!handleExternalIntent(getIntent())) showHome();
         } catch (Throwable error) {
             showStartupError(error);
         }
@@ -187,6 +178,10 @@ public final class MainActivity extends AppCompatActivity {
 
     @Override protected void onResume() {
         super.onResume();
+        ProxyVpnService.resumeIfRequested(this);
+        ProxyVpnService.recheckIfStale(this);
+        if (tabs == null) return;
+        if (screen == Screen.HOME && (egress == null || System.currentTimeMillis() - egress.time > 60_000)) showHome();
         handler.post(statusPoll);
         handler.post(latencyTick);
         refreshStaleRuleSets();
@@ -199,13 +194,18 @@ public final class MainActivity extends AppCompatActivity {
         super.onPause();
     }
 
+    @Override protected void onSaveInstanceState(Bundle state) {
+        if (tabs != null) state.putInt("tab", tabs.getSelectedItemId());
+        super.onSaveInstanceState(state);
+    }
+
     private void goBack() {
-        if (drawer != null && drawer.isDrawerOpen(GravityCompat.START)) { drawer.closeDrawer(GravityCompat.START); return; }
         switch (screen) {
             case HOME: moveTaskToBack(true); return;
-            case SSIDS:
-            case LOGS: showSettings(); return;
+            case SSIDS: showSettings(); return;
+            case VOCABULARY:
             case RULE_SETS:
+            case APPS:
             case IMPORT: showRules(); return;
             case TRANSFER_EXPORT:
             case TRANSFER_IMPORT: showSettings(); return;
@@ -245,16 +245,17 @@ public final class MainActivity extends AppCompatActivity {
 
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(4), dp(4), dp(4), dp(4));
-        ImageButton menu = iconButton(R.drawable.ic_menu, "開啟選單");
-        menu.setOnClickListener(v -> openDrawer());
-        bar.addView(menu);
-        title = text("Chris Proxy", 19, textColor());
+        bar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        backButton = iconButton(R.drawable.ic_back, "返回");
+        backButton.setOnClickListener(v -> goBack());
+        bar.addView(backButton);
+        title = text("Chris Proxy", 22, textColor());
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setGravity(Gravity.CENTER_VERTICAL);
-        title.setPadding(dp(8), 0, dp(8), 0);
-        bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
+        title.setMinimumHeight(dp(48));
+        bar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         refreshButton = iconButton(R.drawable.ic_toolbar_refresh, "重新整理");
         refreshButton.setOnClickListener(v -> refreshCurrent());
         bar.addView(refreshButton);
@@ -262,184 +263,105 @@ public final class MainActivity extends AppCompatActivity {
 
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(dp(18), dp(10), dp(18), dp(28));
+        page.setPadding(dp(20), dp(8), dp(20), dp(32));
         pageScroll = new ScrollView(this);
         pageScroll.setFillViewport(true);
         pageScroll.addView(page);
-        // CoordinatorLayout hosts the swipe-up "needs attention" panel on Home, like the ERP app.
-        androidx.coordinatorlayout.widget.CoordinatorLayout content = new androidx.coordinatorlayout.widget.CoordinatorLayout(this);
-        content.addView(pageScroll, new androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams(-1, -1));
-        attentionSheet = buildAttentionSheet();
-        // Wrap content: expanded, the panel stops at its last row and the blurred page stays visible above.
-        androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams sheetParams =
-                new androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams(-1, -2);
-        sheetBehavior = new com.google.android.material.bottomsheet.BottomSheetBehavior<>();
-        sheetBehavior.setPeekHeight(dp(SHEET_PEEK_DP));
-        sheetBehavior.setHideable(false);
-        sheetBehavior.setFitToContents(true);
-        sheetParams.setBehavior(sheetBehavior);
-        // Pulling the panel up blurs and dims the page behind it, in step with the drag.
-        sheetBehavior.addBottomSheetCallback(new com.google.android.material.bottomsheet.BottomSheetBehavior.BottomSheetCallback() {
-            @Override public void onStateChanged(View sheet, int newState) {
-                if (newState == com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_COLLAPSED) blurPage(0f);
-                if (newState == com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED) blurPage(1f);
-            }
-            @Override public void onSlide(View sheet, float offset) { blurPage(Math.max(0f, offset)); }
+        root.addView(pageScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        tabs = new BottomNavigationView(this);
+        tabs.setBackgroundColor(surfaceColor());
+        tabs.setLabelVisibilityMode(com.google.android.material.navigation.NavigationBarView.LABEL_VISIBILITY_LABELED);
+        tabs.setItemHorizontalTranslationEnabled(false);
+        ColorStateList tint = new ColorStateList(new int[][]{
+                {android.R.attr.state_checked}, {}}, new int[]{accentColor(), mutedColor()});
+        tabs.setItemIconTintList(tint);
+        tabs.setItemTextColor(tint);
+        tabs.setItemIconSize(dp(24));
+        tabs.setItemTextAppearanceActive(R.style.ProxyTabLabel);
+        tabs.setItemTextAppearanceInactive(R.style.ProxyTabLabel);
+        tabs.setItemTextAppearanceActiveBoldEnabled(true);
+        tabs.setItemActiveIndicatorShapeAppearance(com.google.android.material.shape.ShapeAppearanceModel
+                .builder().setAllCornerSizes(dp(16)).build());
+        tabs.setItemActiveIndicatorColor(ColorStateList.valueOf(raisedColor()));
+        tabs.setItemActiveIndicatorWidth(dp(56));
+        tabs.setItemActiveIndicatorHeight(dp(32));
+        tabs.setItemActiveIndicatorMarginHorizontal(dp(4));
+        tabs.setItemActiveIndicatorEnabled(true);
+        tabs.setItemPaddingTop(dp(13));
+        tabs.setItemPaddingBottom(dp(10));
+        tabs.setMinimumHeight(dp(76));
+        tabs.setElevation(0);
+        addTab(R.id.tab_home, "首頁", R.drawable.ic_toolbar_home);
+        addTab(R.id.tab_nodes, "節點", R.drawable.ic_nodes);
+        addTab(R.id.tab_rules, "分流", R.drawable.ic_rules);
+        addTab(R.id.tab_logs, "記錄", R.drawable.ic_log);
+        addTab(R.id.tab_settings, "設定", R.drawable.ic_toolbar_settings);
+        tabs.setOnItemSelectedListener(item -> {
+            openTab(item.getItemId());
+            return true;
         });
-        content.addView(attentionSheet, sheetParams);
-        attentionSheet.setVisibility(View.GONE);
-        root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        drawer = new DrawerLayout(this);
-        drawer.addView(root, new DrawerLayout.LayoutParams(-1, -1));
-        View panel = buildDrawerPanel();
-        drawer.addView(panel, new DrawerLayout.LayoutParams(dp(304), -1, Gravity.START));
-        // targetSdk 35+ is always edge-to-edge: keep the toolbar below the
-        // status bar and the last row / drawer footer above the gesture bar.
-        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(drawer, (view, insets) -> {
+        tabs.setOnItemReselectedListener(item -> {
+            if (isChild(screen)) openTab(item.getItemId());
+            else pageScroll.smoothScrollTo(0, 0);
+        });
+        View divider = new View(this);
+        divider.setBackgroundColor(lineColor());
+        root.addView(divider, new LinearLayout.LayoutParams(-1, 1));
+        root.addView(tabs, new LinearLayout.LayoutParams(-1, -2));
+        View safeBottom = new View(this);
+        safeBottom.setBackgroundColor(surfaceColor());
+        root.addView(safeBottom, new LinearLayout.LayoutParams(-1, 0));
+        // Consume once on the root so Material does not add the gesture inset twice.
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
             androidx.core.graphics.Insets bars = insets.getInsets(
                     androidx.core.view.WindowInsetsCompat.Type.systemBars()
-                            | androidx.core.view.WindowInsetsCompat.Type.displayCutout());
-            root.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            panel.setPadding(bars.left, bars.top, 0, bars.bottom);
+                            | androidx.core.view.WindowInsetsCompat.Type.displayCutout()
+                            | androidx.core.view.WindowInsetsCompat.Type.ime());
+            root.setPadding(bars.left, bars.top, bars.right, 0);
+            boolean typing = insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime());
+            tabs.setVisibility(typing ? View.GONE : View.VISIBLE);
+            divider.setVisibility(typing ? View.GONE : View.VISIBLE);
+            if (safeBottom.getLayoutParams().height != bars.bottom) {
+                safeBottom.setLayoutParams(new LinearLayout.LayoutParams(-1, bars.bottom));
+            }
             return androidx.core.view.WindowInsetsCompat.CONSUMED;
         });
-        drawer.addDrawerListener(new DrawerLayout.SimpleDrawerListener() {
-            @Override public void onDrawerStateChanged(int state) {
-                if (state == DrawerLayout.STATE_DRAGGING && !drawer.isDrawerOpen(GravityCompat.START)) renderDrawer();
-            }
-        });
-        setContentView(drawer);
+        setContentView(root);
     }
 
-    private View buildDrawerPanel() {
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(surfaceColor());
-        float r = dp(20);
-        shape.setCornerRadii(new float[]{0, 0, r, r, r, r, 0, 0});
-        panel.setBackground(shape);
-        panel.setClickable(true);
-
-        drawerList = new LinearLayout(this);
-        drawerList.setOrientation(LinearLayout.VERTICAL);
-        drawerList.setPadding(dp(12), dp(20), dp(12), dp(12));
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(drawerList);
-        panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        View line = new View(this);
-        line.setBackgroundColor(lineColor());
-        panel.addView(line, new LinearLayout.LayoutParams(-1, dp(1)));
-
-        LinearLayout bottom = new LinearLayout(this);
-        bottom.setGravity(Gravity.CENTER_VERTICAL);
-        bottom.setPadding(dp(12), dp(6), dp(16), dp(10));
-        bottom.addView(drawerRow(R.drawable.ic_toolbar_settings, "設定", screen == Screen.SETTINGS, 0,
-                () -> { closeDrawer(); showSettings(); }), new LinearLayout.LayoutParams(0, -2, 1));
-        latencyLabel = text("未連線", 12, mutedColor());
-        bottom.addView(latencyLabel);
-        connectionLight = new View(this);
-        LinearLayout.LayoutParams lightParams = new LinearLayout.LayoutParams(dp(8), dp(8));
-        lightParams.setMargins(dp(8), 0, 0, 0);
-        bottom.addView(connectionLight, lightParams);
-        updateConnectionLight();
-        panel.addView(bottom);
-        return panel;
+    private void addTab(int id, String name, int icon) {
+        android.view.MenuItem item = tabs.getMenu().add(0, id, 0, name).setIcon(icon);
+        androidx.core.view.MenuItemCompat.setContentDescription(item, name);
     }
 
-    private void openDrawer() {
-        renderDrawer();
-        drawer.openDrawer(GravityCompat.START);
+    private void openTab(int id) {
+        if (id == R.id.tab_nodes) showNodes();
+        else if (id == R.id.tab_rules) showRules();
+        else if (id == R.id.tab_logs) showLogs();
+        else if (id == R.id.tab_settings) showSettings();
+        else showHome();
     }
 
-    private void closeDrawer() {
-        drawer.closeDrawer(GravityCompat.START);
+    private static boolean isChild(Screen screen) {
+        return screen != Screen.HOME && screen != Screen.NODES && screen != Screen.RULES
+                && screen != Screen.LOGS && screen != Screen.SETTINGS;
     }
 
-    private void renderDrawer() {
-        drawerList.removeAllViews();
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(8), 0, dp(8), dp(16));
-        ImageView logo = new ImageView(this);
-        logo.setImageResource(R.mipmap.ic_launcher);
-        header.addView(logo, new LinearLayout.LayoutParams(dp(44), dp(44)));
-        LinearLayout names = new LinearLayout(this);
-        names.setOrientation(LinearLayout.VERTICAL);
-        names.setPadding(dp(12), 0, 0, 0);
-        TextView name = text("Chris Proxy", 17, textColor());
-        name.setTypeface(null, Typeface.BOLD);
-        names.addView(name);
-        names.addView(text(stateLabel(ProxyVpnService.state()) + " · " + routing.mode.label, 13, mutedColor()));
-        header.addView(names, new LinearLayout.LayoutParams(0, -2, 1));
-        drawerList.addView(header);
-
-        drawerList.addView(drawerRow(R.drawable.ic_toolbar_home, "首頁", screen == Screen.HOME, 0,
-                () -> { closeDrawer(); showHome(); }));
-        drawerList.addView(drawerRow(R.drawable.ic_nodes, "節點", screen == Screen.NODES, 0,
-                () -> { closeDrawer(); showNodes(); }));
-        boolean inRules = screen == Screen.RULES || screen == Screen.RULE_SETS || screen == Screen.IMPORT;
-        boolean expanded = rulesExpanded || inRules;
-        drawerList.addView(drawerRow(R.drawable.ic_rules, "分流規則" + (expanded ? "  ▾" : "  ▸"), false, 0, () -> {
-            rulesExpanded = !expanded;
-            renderDrawer();
-        }));
-        if (expanded) {
-            drawerList.addView(drawerRow(0, "規則（" + routing.rules.size() + "）", screen == Screen.RULES, 40,
-                    () -> { closeDrawer(); showRules(); }));
-            drawerList.addView(drawerRow(0, "規則集（" + RuleSetStore.list(this).size() + "）", screen == Screen.RULE_SETS, 40,
-                    () -> { closeDrawer(); showRuleSets(); }));
-            drawerList.addView(drawerRow(0, "匯入清單", screen == Screen.IMPORT, 40,
-                    () -> { closeDrawer(); importMenu(); }));
+    private static int tabOf(Screen screen) {
+        switch (screen) {
+            case NODES: case SUBSCRIPTIONS: return R.id.tab_nodes;
+            case RULES: case RULE_SETS: case IMPORT: case APPS: case VOCABULARY: return R.id.tab_rules;
+            case LOGS: return R.id.tab_logs;
+            case SETTINGS: case SSIDS: case TRANSFER_EXPORT: case TRANSFER_IMPORT: return R.id.tab_settings;
+            default: return R.id.tab_home;
         }
-        drawerList.addView(drawerRow(R.drawable.ic_rules, "個人詞庫（" + vocabulary.entries.size() + "）",
-                screen == Screen.VOCABULARY, 0, () -> { closeDrawer(); showVocabulary(); }));
-        drawerList.addView(sectionLabel("診斷"));
-        drawerList.addView(drawerRow(R.drawable.ic_log, "運行記錄", screen == Screen.LOGS, 0,
-                () -> { closeDrawer(); showLogs(); }));
-    }
-
-    private View drawerRow(int icon, String label, boolean selected, int indentDp, Runnable action) {
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16 + indentDp), 0, dp(16), 0);
-        row.setMinimumHeight(dp(indentDp > 0 ? 44 : 52));
-        GradientDrawable shape = new GradientDrawable();
-        shape.setCornerRadius(dp(26));
-        shape.setColor(selected ? raisedColor() : Color.TRANSPARENT);
-        GradientDrawable mask = new GradientDrawable();
-        mask.setCornerRadius(dp(26));
-        mask.setColor(Color.WHITE);
-        row.setBackground(new RippleDrawable(ColorStateList.valueOf((textColor() & 0x00FFFFFF) | 0x22000000), shape, mask));
-        int tint = selected ? accentColor() : textColor();
-        if (icon != 0) {
-            ImageView image = new ImageView(this);
-            image.setImageResource(icon);
-            image.setImageTintList(ColorStateList.valueOf(tint));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(22), dp(22));
-            lp.setMargins(0, 0, dp(14), 0);
-            row.addView(image, lp);
-        }
-        TextView text = text(label, indentDp > 0 ? 14 : 15, indentDp > 0 && !selected ? mutedColor() : tint);
-        if (selected) text.setTypeface(null, Typeface.BOLD);
-        text.setSingleLine(true);
-        text.setEllipsize(TextUtils.TruncateAt.END);
-        row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
-        row.setClickable(true);
-        row.setFocusable(true);
-        row.setContentDescription(label);
-        row.setOnClickListener(v -> action.run());
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(0, dp(1), 0, dp(1));
-        row.setLayoutParams(lp);
-        return row;
     }
 
     private TextView sectionLabel(String value) {
-        TextView view = text(value, 13, mutedColor());
-        view.setPadding(dp(16), dp(18), 0, dp(6));
+        TextView view = text(value, 15, accentColor());
+        view.setTypeface(null, Typeface.BOLD);
+        androidx.core.view.ViewCompat.setAccessibilityHeading(view, true);
+        view.setPadding(0, dp(page.getChildCount() == 0 ? 8 : 20), 0, dp(8));
         return view;
     }
 
@@ -452,86 +374,27 @@ public final class MainActivity extends AppCompatActivity {
             getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
             closeTransfer();
         }
-        beginPageTransition();
+        boolean changed = screen != next;
+        if (changed) beginPageTransition();
+        verifiedLabel = null;
+        backButton.setVisibility(isChild(next) ? View.VISIBLE : View.GONE);
+        tabs.getMenu().findItem(tabOf(next)).setChecked(true);
         screen = next;
+        title.setPadding(isChild(next) ? dp(4) : dp(12), 0, dp(8), 0);
         title.setText(heading);
         refreshButton.setVisibility(next == Screen.HOME || next == Screen.RULE_SETS || next == Screen.LOGS
                 || next == Screen.SUBSCRIPTIONS
                 ? View.VISIBLE : View.GONE);
         page.removeAllViews();
-        pageScroll.scrollTo(0, 0);
-        showAttentionSheet(false);
-    }
-
-    private LinearLayout buildAttentionSheet() {
-        LinearLayout sheet = new LinearLayout(this);
-        sheet.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(surfaceColor());
-        float r = dp(22);
-        shape.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
-        shape.setStroke(dp(1), lineColor());
-        sheet.setBackground(shape);
-        sheet.setElevation(dp(8));
-        sheet.setClickable(true);
-
-        View handle = new View(this);
-        GradientDrawable handleShape = new GradientDrawable();
-        handleShape.setCornerRadius(dp(2));
-        handleShape.setColor(lineColor());
-        handle.setBackground(handleShape);
-        LinearLayout.LayoutParams handleParams = new LinearLayout.LayoutParams(dp(36), dp(4));
-        handleParams.gravity = Gravity.CENTER_HORIZONTAL;
-        handleParams.setMargins(0, dp(10), 0, dp(10));
-        sheet.addView(handle, handleParams);
-
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(20), 0, dp(20), dp(12));
-        TextView name = text("需要處理", 16, textColor());
-        name.setTypeface(null, Typeface.BOLD);
-        header.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-        sheetSummary = text("", 13, mutedColor());
-        header.addView(sheetSummary);
-        header.setOnClickListener(v -> sheetBehavior.setState(
-                sheetBehavior.getState() == com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
-                        ? com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_COLLAPSED
-                        : com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED));
-        sheet.addView(header);
-
-        sheetList = new LinearLayout(this);
-        sheetList.setOrientation(LinearLayout.VERTICAL);
-        sheetList.setPadding(dp(20), 0, dp(20), dp(28));
-        androidx.core.widget.NestedScrollView scroll = new androidx.core.widget.NestedScrollView(this);
-        scroll.addView(sheetList);
-        sheet.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
-        return sheet;
-    }
-
-    private void blurPage(float amount) {
-        if (pageScroll == null) return;
-        pageScroll.setAlpha(1f - 0.35f * amount);
-        if (Build.VERSION.SDK_INT >= 31) {
-            float radius = dp(24) * amount;
-            pageScroll.setRenderEffect(radius < 0.5f ? null
-                    : android.graphics.RenderEffect.createBlurEffect(radius, radius, android.graphics.Shader.TileMode.CLAMP));
-        }
-    }
-
-    private void showAttentionSheet(boolean visible) {
-        if (attentionSheet == null) return;
-        attentionSheet.setVisibility(visible ? View.VISIBLE : View.GONE);
-        if (!visible) blurPage(0f);
-        if (visible) sheetBehavior.setState(com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_COLLAPSED);
-        // Keep the last home row reachable above the collapsed panel.
-        page.setPadding(dp(18), dp(10), dp(18), dp(28) + (visible ? dp(SHEET_PEEK_DP) : 0));
+        if (changed) pageScroll.scrollTo(0, 0);
     }
 
     private void refreshCurrent() {
         if (screen == Screen.RULE_SETS) refreshAllRuleSets();
         else if (screen == Screen.SUBSCRIPTIONS) refreshSubscriptions(SubscriptionStore.list(this), true);
         else if (screen == Screen.LOGS) showLogs();
-        else { measureLatency(true); probeEgress(true); }
+        else if (ProxyVpnService.state().live()) checkNow();
+        else probeEgress();
     }
 
     /** 180 ms fade with an 8 dp rise, skipped when system animations are off. */
@@ -551,54 +414,72 @@ public final class MainActivity extends AppCompatActivity {
     private void showHome() {
         enter(Screen.HOME, "Chris Proxy");
         ProxyVpnService.State state = ProxyVpnService.state();
-        lastRenderedState = state;
+
         List<ProxyProfile> profiles = ProxyProfileStore.load(this);
         ProxyProfile selected = ProxyProfileStore.selected(this);
         List<RuleSet> sets = RuleSetStore.list(this);
 
-        int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
-        String greeting = hour >= 5 && hour < 11 ? "早安" : hour >= 11 && hour < 18 ? "午安" : "晚安";
         String ssid = SsidResolver.currentSsid(this);
-        boolean wifiException = !ssid.startsWith("<") && policy.directSsids.contains(ssid.trim());
-        boolean live = state == ProxyVpnService.State.RUNNING || state == ProxyVpnService.State.STARTING;
-
-        // Open layout, no card: each fact appears once. Wi-Fi only shows up in "路線".
-        TextView hello = text(greeting + "，" + deviceName(), 15, mutedColor());
-        hello.setPadding(dp(2), dp(4), 0, dp(20));
-        page.addView(hello);
+        String key = ProxyVpnService.routes.key(state, ssid);
+        if (!egressKey.equals(key)) {
+            egressKey = key;
+            egress = null;
+        }
+        boolean live = state.live();
+        boolean healthy = state == ProxyVpnService.State.RUNNING
+                && !ProxyVpnService.stale(android.os.SystemClock.elapsedRealtime());
+        if (healthy && (egress == null || System.currentTimeMillis() - egress.time > 60_000)) probeEgress();
+        if (!healthy) latencyValue = "未連線";
 
         LinearLayout statusRow = new LinearLayout(this);
         statusRow.setGravity(Gravity.CENTER_VERTICAL);
         View dot = new View(this);
-        setDot(dot, state == ProxyVpnService.State.RUNNING ? successColor()
+        setDot(dot, healthy ? successColor()
                 : state == ProxyVpnService.State.FAILED ? dangerColor()
-                : state == ProxyVpnService.State.STARTING ? amberColor() : Color.GRAY);
+                : live || state == ProxyVpnService.State.STOPPING ? amberColor() : Color.GRAY);
         LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(12), dp(12));
         dotParams.setMargins(dp(2), 0, dp(12), 0);
         statusRow.addView(dot, dotParams);
-        TextView big = text(stateLabel(state), 30, textColor());
+        boolean compact = getResources().getConfiguration().screenWidthDp < 370
+                || getResources().getConfiguration().fontScale > 1.20f;
+        TextView big = text(stateLabel(state), compact ? 23 : 28, textColor());
+        big.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         big.setTypeface(null, Typeface.BOLD);
         statusRow.addView(big, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView modeLabel = text(routing.mode.label + " ▾", 14, accentColor());
-        modeLabel.setPadding(dp(12), dp(10), dp(4), dp(10));
+        TextView modeLabel = text(routing.mode.label + " ▾", 16, accentColor());
+        modeLabel.setGravity(Gravity.CENTER_VERTICAL);
+        modeLabel.setMinimumHeight(dp(48));
+        modeLabel.setPadding(dp(compact ? 0 : 12), 0, dp(4), 0);
+        android.util.TypedValue ripple = new android.util.TypedValue();
+        getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
+        modeLabel.setBackgroundResource(ripple.resourceId);
         modeLabel.setOnClickListener(v -> chooseMode());
         modeLabel.setContentDescription("出站模式：" + routing.mode.label + "，點一下切換");
-        statusRow.addView(modeLabel);
+        if (!compact) statusRow.addView(modeLabel);
         page.addView(statusRow);
+        if (compact) page.addView(modeLabel);
 
-        View gap = new View(this);
-        page.addView(gap, new LinearLayout.LayoutParams(-1, dp(24)));
-        infoRow("節點", selected == null ? "尚未新增" : selected.label, this::showNodes);
-        if (live) infoRow("延遲", latencyLabel == null ? "—" : latencyLabel.getText().toString(), () -> measureLatency(true));
-        infoRow("出口", exitValue(), () -> probeEgress(true));
-        infoRow("路線", routeValue(state, ssid, wifiException), null);
+        String path;
+        if (healthy) path = ProxyVpnService.direction();
+        else if (state == ProxyVpnService.State.STOPPED) path = "VPN 尚未啟動";
+        else if (state == ProxyVpnService.State.WAITING) path = "已保留 VPN，網路恢復後會自動驗證。";
+        else if (state == ProxyVpnService.State.RESTRICTED) path = "規則禁止預設連線";
+        else if (!ProxyVpnService.lastError().isEmpty()) path = ProxyVpnService.lastError();
+        else if (state == ProxyVpnService.State.STOPPING) path = "正在關閉 VPN";
+        else path = "正在確認 VPN 和出口能否連線";
+        TextView pathLabel = text(path, 16, healthy && ProxyVpnService.wifiBypass() ? amberColor() : mutedColor());
+        pathLabel.setPadding(0, dp(6), 0, dp(2));
+        page.addView(pathLabel);
 
         Button toggle;
-        if (profiles.isEmpty()) {
+        if (profiles.isEmpty() && !live) {
             toggle = pillButton("新增節點", true);
             toggle.setOnClickListener(v -> showNodes());
+        } else if (state == ProxyVpnService.State.STOPPING) {
+            toggle = pillButton("正在中斷…", false);
+            toggle.setEnabled(false);
         } else if (live) {
-            toggle = pillButton(state == ProxyVpnService.State.STARTING ? "連線中…" : "中斷連線", false);
+            toggle = pillButton("中斷連線", false);
             toggle.setOnClickListener(v -> stopProxy());
         } else {
             toggle = pillButton("開始連線", true);
@@ -606,14 +487,29 @@ public final class MainActivity extends AppCompatActivity {
         }
         toggle.setTextSize(16);
         toggle.setTypeface(null, Typeface.BOLD);
-        LinearLayout.LayoutParams toggleParams = new LinearLayout.LayoutParams(-1, dp(56));
-        toggleParams.setMargins(0, dp(32), 0, 0);
+        toggle.setMinimumHeight(dp(54));
+        LinearLayout.LayoutParams toggleParams = new LinearLayout.LayoutParams(-1, -2);
+        toggleParams.setMargins(0, dp(18), 0, dp(8));
         page.addView(toggle, toggleParams);
-        if (egress == null || System.currentTimeMillis() - egress.time > 60_000) probeEgress(false);
-        if (state == ProxyVpnService.State.RUNNING && latencyLabel != null
-                && "未連線".contentEquals(latencyLabel.getText())) measureLatency(true);
 
-        // "What needs a person" lives in the swipe-up panel; routing lives in the drawer.
+        page.addView(sectionLabel("連線資訊"));
+        if (healthy || state == ProxyVpnService.State.STOPPED) {
+            infoRow("出口 IP", state == ProxyVpnService.State.STOPPED && egress == null && !egressRunning
+                    ? "點按檢測本地出口" : exitValue(), this::probeEgress);
+        } else {
+            infoRow("出口 IP", "尚未驗證", null);
+        }
+        infoRow("所選節點", selected == null ? "尚未新增" : selected.label, this::showNodes);
+        if (healthy) {
+            if ("未連線".equals(latencyValue)) measureLatency(false);
+            infoRow("節點延遲", "未連線".equals(latencyValue) ? "測試中…" : latencyValue, () -> measureLatency(true));
+            verifiedLabel = infoRow("最近驗證", verifiedText(), this::checkNow);
+            muted(ProxyVpnService.wifiBypass() ? "此 Wi-Fi 已設為直連。離開後會恢復分流。"
+                    : "出口 IP 來自測試連線。各 App 依分流設定連線。");
+        } else if (live) {
+            muted("連線驗證成功後才會顯示出口 IP。");
+        }
+
         int failed = 0;
         int stale = 0;
         long now = System.currentTimeMillis();
@@ -623,54 +519,63 @@ public final class MainActivity extends AppCompatActivity {
         }
         int subFailed = 0;
         for (SubscriptionStore.Subscription sub : SubscriptionStore.list(this)) if (!sub.error.isEmpty()) subFailed++;
-        int lastFailed = state == ProxyVpnService.State.FAILED ? 1 : 0;
+        int lastFailed = state == ProxyVpnService.State.FAILED || (live && !healthy && state != ProxyVpnService.State.RESTRICTED) ? 1 : 0;
         int orphans = RoutingStore.orphaned(routing, profiles).size();
         int items = (lastFailed > 0 ? 1 : 0) + (orphans > 0 ? 1 : 0) + (failed > 0 ? 1 : 0) + (stale > 0 ? 1 : 0) + (subFailed > 0 ? 1 : 0);
-        sheetSummary.setText(items == 0 ? "一切正常" : items + " 項");
-        sheetSummary.setTextColor(items > 0 ? amberColor() : mutedColor());
-        sheetSummary.setTypeface(null, items > 0 ? Typeface.BOLD : Typeface.NORMAL);
-        sheetList.removeAllViews();
-        boolean wasExpanded = sheetBehavior.getState() == com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED;
-        showAttentionSheet(true);
-        if (wasExpanded) sheetBehavior.setState(com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED);
-        LinearLayout attention = sheetList;
-        attentionRow(attention, R.drawable.ic_log, "上次連線失敗", lastFailed, ProxyVpnService.lastError(), this::showLogs);
+        if (items == 0) return;
+        page.addView(sectionLabel("待處理（" + items + "）"));
+        LinearLayout attention = page;
+        attentionRow(attention, R.drawable.ic_log, "連線狀態", lastFailed, ProxyVpnService.lastError().isEmpty() ? stateLabel(state) : ProxyVpnService.lastError(), this::showLogs);
         attentionRow(attention, R.drawable.ic_rules, "規則指向已刪除的節點", orphans, null, this::showRules);
         attentionRow(attention, R.drawable.ic_rules, "規則集更新失敗", failed, null, this::showRuleSets);
         attentionRow(attention, R.drawable.ic_rules, "規則集超過 7 天未更新", stale, null, this::showRuleSets);
         attentionRow(attention, R.drawable.ic_nodes, "訂閱更新失敗", subFailed, null, this::showSubscriptions);
     }
 
-    /** Connection state + Wi-Fi name: when either changes the exit may change. */
     private String egressContext() {
-        return ProxyVpnService.state() + "|" + SsidResolver.currentSsid(this);
+        return ProxyVpnService.routes.key(ProxyVpnService.state(), SsidResolver.currentSsid(this));
     }
 
     private String exitValue() {
+        if (ProxyVpnService.routes.busy()) return "套用設定中…";
         if (egress == null) return egressRunning ? "檢測中…" : "—";
         if (!egress.error.isEmpty()) return "無法檢測 · 點一下重試";
         return egress.ip + (egress.place.isEmpty() ? "" : "\n" + egress.place);
     }
 
-    /** How traffic leaves right now; the one place Wi-Fi exceptions are mentioned. */
-    private String routeValue(ProxyVpnService.State state, String ssid, boolean wifiException) {
-        if (state != ProxyVpnService.State.RUNNING) return "未連線，直接連網";
-        String via = egress == null || !egress.error.isEmpty() || egress.route.isEmpty() ? null : egress.route;
-        if (wifiException) return "直連 · Wi-Fi「" + ssid + "」例外";
-        if (via != null) return via + " · " + routing.mode.label;
-        return routing.mode.label;
+    private void checkNow() {
+        startService(new Intent(this, ProxyVpnService.class).setAction(ProxyVpnService.ACTION_CHECK));
     }
 
-    /** Label on the left, value on the right; a hairline separates rows. */
-    private void infoRow(String label, String value, Runnable action) {
+    private String verifiedText() {
+        renderedVerification = ProxyVpnService.verifiedAt();
+        long time = System.currentTimeMillis() - Math.max(0, android.os.SystemClock.elapsedRealtime() - renderedVerification);
+        return new java.text.SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new java.util.Date(time))
+                + "   HTTPS 通過";
+    }
+
+    private TextView infoRow(String label, String value, Runnable action) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(2), dp(14), dp(2), dp(14));
-        TextView name = text(label, 14, mutedColor());
-        row.addView(name, new LinearLayout.LayoutParams(dp(64), -2));
+        row.setMinimumHeight(dp(60));
+        row.setPadding(0, dp(14), 0, dp(14));
+        boolean stack = getResources().getConfiguration().fontScale > 1.2f
+                || getResources().getConfiguration().screenWidthDp < 360;
+        if (stack) row.setOrientation(LinearLayout.VERTICAL);
+        TextView name = text(label, 15, mutedColor());
+        if (stack) name.setPadding(0, 0, 0, dp(4));
+        row.addView(name, new LinearLayout.LayoutParams(stack ? -1 : dp(92), -2));
         TextView v = text(value, 16, textColor());
+        int newline = value.indexOf('\n');
+        if (newline > 0) {
+            android.text.SpannableString formatted = new android.text.SpannableString(value);
+            formatted.setSpan(new android.text.style.ForegroundColorSpan(mutedColor()), newline + 1, value.length(), 0);
+            formatted.setSpan(new android.text.style.RelativeSizeSpan(.9f), newline + 1, value.length(), 0);
+            formatted.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), 0, newline, 0);
+            v.setText(formatted);
+        }
         v.setLineSpacing(dp(2), 1f);
-        row.addView(v, new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(v, stack ? new LinearLayout.LayoutParams(-1, -2) : new LinearLayout.LayoutParams(0, -2, 1));
         if (action != null) {
             android.util.TypedValue bg = new android.util.TypedValue();
             getTheme().resolveAttribute(android.R.attr.selectableItemBackground, bg, true);
@@ -682,35 +587,39 @@ public final class MainActivity extends AppCompatActivity {
         View line = new View(this);
         line.setBackgroundColor(lineColor());
         page.addView(line, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1) / 2)));
+        return v;
     }
 
-    private void probeEgress(boolean force) {
-        if (egressRunning) return;
-        if (!force && ProxyVpnService.state() == ProxyVpnService.State.STARTING) return;
+    private void probeEgress() {
+        if (egressRunning || ProxyVpnService.routes.busy()) return;
+        ProxyVpnService.State state = ProxyVpnService.state();
+        if (state != ProxyVpnService.State.STOPPED && state != ProxyVpnService.State.RUNNING) return;
+        if (ProxyVpnService.stale(android.os.SystemClock.elapsedRealtime())) {
+            checkNow();
+            return;
+        }
+        String started = egressContext();
         egressRunning = true;
-        egressKey = egressContext();
         new Thread(() -> {
-            EgressProbe.Result result = EgressProbe.run(this);
+            EgressProbe.Result result = EgressProbe.run(state);
             runOnUiThread(() -> {
                 egressRunning = false;
-                egress = result;
+                if (isDestroyed() || isFinishing()) return;
+                if (started.equals(egressContext()) && started.equals(egressKey)) egress = result;
                 if (screen == Screen.HOME) showHome();
             });
         }, "egress-probe").start();
     }
 
     private static String stateLabel(ProxyVpnService.State state) {
-        switch (state) {
-            case RUNNING: return "已連線";
-            case STARTING: return "連線中…";
-            case FAILED: return "連線失敗";
-            default: return "未連線";
-        }
+        if (state == ProxyVpnService.State.RUNNING && ProxyVpnService.stale(android.os.SystemClock.elapsedRealtime()))
+            return "等待重新驗證";
+        return state.label;
     }
-
 
     /** Open row like the home rows: icon, label (+ detail), count; hairline below. */
     private void attentionRow(LinearLayout parent, int icon, String label, int count, String detail, Runnable action) {
+        if (count == 0) return;
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(4), dp(14), dp(8), dp(14));
@@ -743,7 +652,7 @@ public final class MainActivity extends AppCompatActivity {
     private static String modeDescription(Routing.Mode mode) {
         switch (mode) {
             case GLOBAL: return "除區域網路外，所有流量都走目前節點";
-            case DIRECT: return "VPN 保持開啟，但所有流量直接連線（排查問題用）";
+            case DIRECT: return "允許的流量直接連線，App 禁止連線與 IP 限制保留";
             default: return "依規則由上往下比對，符合的第一條決定走向";
         }
     }
@@ -770,16 +679,16 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void measureLatency(boolean force) {
-        if (latencyLabel == null) return;
         ProxyProfile selected = ProxyVpnService.state() == ProxyVpnService.State.RUNNING
                 ? ProxyProfileStore.selected(this) : null;
         if (selected == null) {
-            latencyLabel.setText("未連線");
-            connectionColor = Color.GRAY;
-            updateConnectionLight();
+            latencyValue = "未連線";
             return;
         }
-        if (!force && System.currentTimeMillis() - lastRealTest < 120_000) return;
+        if (!force && System.currentTimeMillis() - lastRealTest < 120_000) {
+            latencyValue = latency.getOrDefault(selected.id(), "點按測試");
+            return;
+        }
         if (RealLatencyTester.isRunning()) return;
         lastRealTest = System.currentTimeMillis();
         runRealLatencyTest(ProxyProfileStore.load(this));
@@ -798,31 +707,38 @@ public final class MainActivity extends AppCompatActivity {
             }
             if (error != null) toast("延遲測試失敗：" + error);
             ProxyProfile selected = ProxyProfileStore.selected(this);
-            if (latencyLabel != null && selected != null && ProxyVpnService.state() == ProxyVpnService.State.RUNNING) {
+            if (selected != null && ProxyVpnService.state() == ProxyVpnService.State.RUNNING) {
                 Integer d = delays.get(selected.id());
-                latencyLabel.setText(d == null || d < 0 ? "失敗" : d + " ms");
-                connectionColor = d == null || d < 0 ? dangerColor() : d >= 460 ? amberColor() : successColor();
-                updateConnectionLight();
+                latencyValue = d == null || d < 0 ? "失敗" : d + " ms";
             }
             if (screen == Screen.NODES) showNodes();
             else if (screen == Screen.HOME) showHome();
         }));
     }
 
-    private void updateConnectionLight() {
-        if (connectionLight == null) return;
-        setDot(connectionLight, connectionColor);
-        connectionLight.setContentDescription(connectionColor == Color.GRAY ? "未連線" : latencyLabel.getText());
-    }
-
     // ---------------------------------------------------------------- nodes
 
     private void showNodes() {
         enter(Screen.NODES, "節點");
-        List<ProxyProfile> profiles = ProxyProfileStore.load(this);
+        List<ProxyProfile> profiles;
+        try {
+            profiles = ProxyProfileStore.readProfiles(this);
+        } catch (IllegalStateException e) {
+            muted(e.getMessage());
+            return;
+        }
         int selectedIndex = ProxyProfileStore.selectedIndex(this);
-        page.addView(card(0, "新增節點", "貼上 vless://、ss://、hy2:// 或 WireGuard 設定", CardStyle.PRIMARY, this::addNodeDialog));
-        page.addView(card(0, "掃描 QR 新增", "相機掃描節點 QR", CardStyle.TONAL, this::scanProfileQr));
+        LinearLayout actions = new LinearLayout(this);
+        actions.setPadding(0, dp(4), 0, dp(10));
+        Button add = pillButton("新增節點", true);
+        add.setOnClickListener(v -> addNodeDialog());
+        Button scan = pillButton("掃描 QR 新增", false);
+        scan.setOnClickListener(v -> scanProfileQr());
+        actions.addView(add, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams second = new LinearLayout.LayoutParams(0, -2, 1);
+        second.setMarginStart(dp(10));
+        actions.addView(scan, second);
+        page.addView(actions);
         List<SubscriptionStore.Subscription> subs = SubscriptionStore.list(this);
         page.addView(card(0, "訂閱", subs.isEmpty() ? "從訂閱網址匯入節點，每天自動更新"
                 : subs.size() + " 個訂閱", CardStyle.PLAIN, this::showSubscriptions));
@@ -830,7 +746,7 @@ public final class MainActivity extends AppCompatActivity {
             muted("節點以 Android Keystore 加密保存。");
             return;
         }
-        page.addView(card(0, "測試全部延遲", "經由每個節點實際握手並連線測量，約 10–20 秒", CardStyle.PLAIN, this::testAllLatency));
+        page.addView(card(0, "測試全部延遲", "逐一測試節點實際連線，約 10–20 秒", CardStyle.TONAL, this::testAllLatency));
         page.addView(sectionLabel("已保存（" + profiles.size() + "）"));
         for (int i = 0; i < profiles.size(); i++) {
             final int index = i;
@@ -841,37 +757,196 @@ public final class MainActivity extends AppCompatActivity {
             for (RouteRule rule : routing.rules) if (profile.id().equals(rule.nodeId())) referenced++;
             String source = SubscriptionStore.sourceOf(subs, profile.id());
             listRow((inUse ? "✓ " : "") + profile.label,
-                    profile.type.name() + (inUse ? " · 使用中" : "") + (source == null ? "" : " · 訂閱：" + source),
+                    nodeProtocol(profile, profiles) + tlsWarning(profile) + (inUse ? " · 使用中" : "") + (source == null ? "" : " · 訂閱：" + source),
                     (result == null ? "尚未測速" : result) + (referenced > 0 ? " · " + referenced + " 條規則指定" : ""),
                     inUse ? accentColor() : textColor(),
-                    () -> nodeSheet(index, profile, inUse));
+                    () -> nodeDetails(index, profile, inUse));
         }
     }
 
-    private void nodeSheet(int index, ProxyProfile profile, boolean inUse) {
-        BottomSheetDialog sheet = sheet();
-        LinearLayout body = sheetBody(sheet, profile.label, profile.type.name() + " · ID " + profile.id());
+    private static String nodeProtocol(ProxyProfile profile, List<ProxyProfile> profiles) {
+        String via = WarpConfig.via(profile.rawConfig);
+        if (via == null) return profile.type.name();
+        if (WarpConfig.DIRECT.equals(via)) return "WireGuard · 直連 WARP";
+        for (ProxyProfile p : profiles) if (p.id().equals(via)) return p.label + " → WARP";
+        return "WARP · 前置節點缺失";
+    }
+
+    private void chooseWarpUpstream(String current, java.util.function.Consumer<String> onChoice) {
+        List<ProxyProfile> profiles = ProxyProfileStore.load(this);
+        List<String> ids = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        ids.add(WarpConfig.DIRECT);
+        labels.add("直接連線到 WARP");
+        for (ProxyProfile p : profiles) {
+            if (p.type == ProxyProfile.Type.WIREGUARD) continue;
+            ids.add(p.id());
+            labels.add(p.label + " → WARP · " + p.type.name());
+        }
+        int checked = ids.indexOf(current);
+        dialog().setTitle("WARP 前置代理（須支援 UDP）")
+                .setSingleChoiceItems(labels.toArray(new String[0]), checked, (d, which) -> {
+                    try {
+                        onChoice.accept(ids.get(which));
+                        d.dismiss();
+                    } catch (IllegalStateException e) {
+                        toast(e.getMessage());
+                    }
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private static String tlsWarning(ProxyProfile profile) {
+        return SingBoxConfig.skipsCertificateVerification(profile) ? " · 已停用 TLS 憑證驗證" : "";
+    }
+
+    private void nodeDetails(int index, ProxyProfile profile, boolean inUse) {
+        AlertDialog detail = dialog().setNegativeButton("關閉", null).create();
+        LinearLayout body = detailBody(detail, profile.label, profile.type.name() + tlsWarning(profile) + " · ID " + profile.id());
         if (!inUse) {
             body.addView(card(0, "設為使用中", "沒有指定節點的代理流量都會走這裡", CardStyle.PRIMARY, () -> {
-                sheet.dismiss();
+                detail.dismiss();
                 ProxyProfileStore.setSelectedIndex(this, index);
                 AppLogger.log(this, "INFO", "切換目前節點=" + profile.id());
                 applyChange();
                 showNodes();
             }));
         }
+        if (WarpConfig.via(profile.rawConfig) != null) {
+            body.addView(card(0, "WARP 前置代理", nodeProtocol(profile, ProxyProfileStore.load(this)),
+                    CardStyle.TONAL, () -> {
+                        detail.dismiss();
+                        chooseWarpUpstream(WarpConfig.via(profile.rawConfig), via -> {
+                            ProxyProfileStore.setWarpUpstream(this, profile.id(), via);
+                            latency.remove(profile.id());
+                            applyChange();
+                            showNodes();
+                        });
+                    }));
+        }
         body.addView(card(0, "新增指定此節點的規則", "例如某個網域或 App 一律走這個節點", CardStyle.TONAL, () -> {
-            sheet.dismiss();
+            detail.dismiss();
             editRule(-1, RouteRule.nodeTarget(profile.id()));
         }));
         body.addView(card(0, "刪除節點", "無法復原", CardStyle.DANGER, () -> {
-            sheet.dismiss();
+            detail.dismiss();
             confirmRemoveNode(index, profile);
         }));
-        sheet.show();
+        detail.show();
     }
 
     private void addNodeDialog() {
+        String[] methods = {"貼上連結或 WireGuard 設定", "手動輸入 VLESS", "手動輸入 Shadowsocks",
+                "手動輸入 Hysteria 2", "手動輸入 WireGuard", "Cloudflare WARP（WireGuard）"};
+        ProxyProfile.Type[] protocols = {ProxyProfile.Type.VLESS, ProxyProfile.Type.SHADOWSOCKS,
+                ProxyProfile.Type.HY2, ProxyProfile.Type.WIREGUARD};
+        dialog().setTitle("新增節點").setItems(methods, (d, which) -> {
+            if (which == 0) pasteNodeDialog();
+            else if (which == methods.length - 1) warpDialog();
+            else manualNodeDialog(protocols[which - 1], methods[which], false);
+        }).setNegativeButton("取消", null).show();
+    }
+
+    private void warpDialog() {
+        String[] options = {"建立免費 WARP", "貼上設定或手動輸入"};
+        dialog().setTitle("Cloudflare WARP").setItems(options, (d, which) -> {
+            if (which == 1) {
+                manualNodeDialog(ProxyProfile.Type.WIREGUARD, "WARP · WireGuard", true);
+            } else if (android.os.Build.VERSION.SDK_INT < 33) {
+                toast("自動建立需要 Android 13 或以上，請匯入 WireGuard 設定");
+            } else {
+                chooseWarpUpstream(WarpConfig.DIRECT, this::confirmWarpRegistration);
+            }
+        }).setNegativeButton("取消", null).show();
+    }
+
+    private void confirmWarpRegistration(String via) {
+        String path = "直接連線到 WARP";
+        if (!WarpConfig.DIRECT.equals(via)) {
+            try {
+                path = WarpUpstream.find(ProxyProfileStore.load(this), via).label + " → WARP";
+            } catch (java.io.IOException e) {
+                toast(e.getMessage());
+                return;
+            }
+        }
+        TextView message = text("註冊及隧道路徑　" + path + "\n\n將在本機產生 WireGuard 金鑰，向 Cloudflare 傳送公鑰、系統類型、語系與同意時間，註冊免費 WARP。私鑰加密保存在本機。"
+                + "\n\n服務條款\nhttps://www.cloudflare.com/application/terms/"
+                + "\n\n隱私政策\nhttps://www.cloudflare.com/application/privacypolicy/", 15, textColor());
+        android.text.util.Linkify.addLinks(message, android.text.util.Linkify.WEB_URLS);
+        dialog().setTitle("建立免費 WARP").setView(padded(message))
+                .setNegativeButton("取消", null)
+                .setPositiveButton("同意並建立", (d, w) -> registerWarp(via)).show();
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean registeringWarp =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    private void registerWarp(String via) {
+        if (!registeringWarp.compareAndSet(false, true)) {
+            toast("WARP 註冊進行中");
+            return;
+        }
+        AlertDialog progress = dialog().setTitle("建立免費 WARP")
+                .setMessage("正在向 Cloudflare 註冊…").setCancelable(false).show();
+        new Thread(() -> {
+            String error = null;
+            try {
+                String raw = WarpUpstream.register(getApplicationContext(), via);
+                ProxyProfileStore.add(getApplicationContext(), ProxyProfileParser.parse(raw));
+                ProxyVpnService.reloadIfRunning(getApplicationContext());
+            } catch (WarpRegistration.Rejected e) {
+                error = "Cloudflare 拒絕註冊（HTTP " + e.status + "），可稍後再試或手動匯入設定。";
+            } catch (java.security.GeneralSecurityException e) {
+                error = "此裝置無法產生 X25519 金鑰，請手動匯入設定。";
+            } catch (IllegalStateException e) {
+                error = "無法儲存 WARP，請檢查前置節點與本機加密儲存。";
+            } catch (Exception e) {
+                error = WarpConfig.DIRECT.equals(via)
+                        ? "WARP 直連註冊失敗，請檢查網路或選擇前置代理。"
+                        : "透過指定前置代理註冊失敗，請檢查節點或更換前置代理。";
+            } finally {
+                registeringWarp.set(false);
+            }
+            String failure = error;
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                progress.dismiss();
+                if (failure == null) {
+                    showNodes();
+                    toast("已加入免費 WARP");
+                } else {
+                    dialog().setTitle("未能建立 WARP").setMessage(failure)
+                            .setPositiveButton("關閉", null).show();
+                }
+            });
+        }, "warp-registration").start();
+    }
+
+    private void manualNodeDialog(ProxyProfile.Type type, String title, boolean warp) {
+        ManualNodeForm form = new ManualNodeForm(this, type, warp);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        AlertDialog editor = dialog().setTitle(title).setView(scroll)
+                .setPositiveButton("儲存", null).setNegativeButton("取消", null).create();
+        editor.setOnShowListener(ignored -> editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                String raw = form.rawConfig();
+                if (warp) chooseWarpUpstream(WarpConfig.DIRECT, via -> {
+                    if (addProfiles(WarpConfig.withVia(raw, via))) editor.dismiss();
+                });
+                else if (addProfiles(raw)) editor.dismiss();
+            } catch (IllegalArgumentException e) {
+                toast(e.getMessage());
+            }
+        }));
+        if (editor.getWindow() != null) {
+            editor.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+            editor.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        editor.show();
+    }
+
+    private void pasteNodeDialog() {
         EditText input = field("貼上一個或多個節點", false);
         input.setMinLines(4);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -886,7 +961,7 @@ public final class MainActivity extends AppCompatActivity {
 
     private boolean addProfiles(String raw) {
         try {
-            List<ProxyProfile> existing = ProxyProfileStore.load(this);
+            List<ProxyProfile> existing = ProxyProfileStore.readProfiles(this);
             LinkedHashSet<String> ids = new LinkedHashSet<>();
             for (ProxyProfile p : existing) ids.add(p.id());
             int added = 0;
@@ -916,7 +991,12 @@ public final class MainActivity extends AppCompatActivity {
                 + (referenced > 0 ? "\n\n有 " + referenced + " 條規則指定此節點，刪除後會改走目前使用的節點。" : "");
         dialog().setTitle("刪除節點？").setMessage(message)
                 .setPositiveButton("刪除", (d, w) -> {
-                    ProxyProfileStore.remove(this, index);
+                    try {
+                        ProxyProfileStore.remove(this, index);
+                    } catch (IllegalStateException e) {
+                        toast(e.getMessage());
+                        return;
+                    }
                     AppLogger.log(this, "INFO", "刪除節點=" + profile.id());
                     applyChange();
                     showNodes();
@@ -962,7 +1042,7 @@ public final class MainActivity extends AppCompatActivity {
             String third = !sub.error.isEmpty() ? "更新失敗：" + sub.error
                     : sub.updatedAt == 0 ? "尚未更新" : "更新於 " + ago(sub.updatedAt);
             listRow(sub.name, sub.nodeIds.size() + " 個節點", third,
-                    sub.error.isEmpty() ? textColor() : dangerColor(), () -> subscriptionSheet(sub));
+                    sub.error.isEmpty() ? textColor() : dangerColor(), () -> subscriptionDetails(sub));
         }
     }
 
@@ -977,7 +1057,7 @@ public final class MainActivity extends AppCompatActivity {
         ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
         if (clip != null && clip.getItemCount() > 0) {
             CharSequence text = clip.getItemAt(0).coerceToText(this);
-            if (text != null && text.toString().trim().matches("(?i)https?://\\S+")) url.setText(text.toString().trim());
+            if (text != null && RuleSetStore.isHttpsUrl(text.toString().trim())) url.setText(text.toString().trim());
         }
         form.addView(name);
         form.addView(url);
@@ -986,49 +1066,70 @@ public final class MainActivity extends AppCompatActivity {
                 .setView(form).setPositiveButton("匯入", null).setNegativeButton("取消", null).create();
         d.setOnShowListener(x -> d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String value = url.getText().toString().trim();
-            if (!value.matches("(?i)https?://\\S+")) { url.setError("請輸入 http:// 或 https:// 網址"); return; }
+            if (!RuleSetStore.isHttpsUrl(value)) { url.setError("請輸入有效的 HTTPS 網址"); return; }
+            SubscriptionStore.Subscription sub;
+            try {
+                sub = SubscriptionStore.add(this, name.getText().toString(), value);
+            } catch (IllegalStateException e) {
+                toast(e.getMessage());
+                return;
+            }
             d.dismiss();
-            SubscriptionStore.Subscription sub = SubscriptionStore.add(this, name.getText().toString(), value);
             refreshSubscriptions(java.util.Collections.singletonList(sub), true);
         }));
         d.show();
     }
 
-    private void subscriptionSheet(SubscriptionStore.Subscription sub) {
-        BottomSheetDialog sheet = sheet();
-        LinearLayout body = sheetBody(sheet, sub.name, sub.nodeIds.size() + " 個節點"
+    private void subscriptionDetails(SubscriptionStore.Subscription sub) {
+        AlertDialog detail = dialog().setNegativeButton("關閉", null).create();
+        LinearLayout body = detailBody(detail, sub.name, sub.nodeIds.size() + " 個節點"
                 + (sub.updatedAt == 0 ? "" : " · 更新於 " + ago(sub.updatedAt)));
         body.addView(card(0, "立即更新", null, CardStyle.PRIMARY, () -> {
-            sheet.dismiss();
+            detail.dismiss();
             refreshSubscriptions(java.util.Collections.singletonList(sub), true);
         }));
         body.addView(card(0, "重新命名", null, CardStyle.PLAIN, () -> {
-            sheet.dismiss();
+            detail.dismiss();
             EditText input = field("名稱", true);
             input.setText(sub.name);
             dialog().setTitle("重新命名").setView(padded(input))
                     .setPositiveButton("儲存", (d, w) -> {
-                        SubscriptionStore.rename(this, sub.id, input.getText().toString());
+                        try {
+                            SubscriptionStore.rename(this, sub.id, input.getText().toString());
+                        } catch (IllegalStateException e) {
+                            toast(e.getMessage());
+                            return;
+                        }
                         showSubscriptions();
                     })
                     .setNegativeButton("取消", null).show();
         }));
         body.addView(card(0, "刪除訂閱", null, CardStyle.DANGER, () -> {
-            sheet.dismiss();
+            detail.dismiss();
             dialog().setTitle("刪除「" + sub.name + "」？")
                     .setMessage("要一併移除這個訂閱帶來的 " + sub.nodeIds.size() + " 個節點嗎？")
                     .setPositiveButton("刪除並移除節點", (d, w) -> {
-                        SubscriptionStore.delete(this, sub.id, true);
+                        try {
+                            SubscriptionStore.delete(this, sub.id, true);
+                        } catch (IllegalStateException e) {
+                            toast(e.getMessage());
+                            return;
+                        }
                         applyChange();
                         showSubscriptions();
                     })
                     .setNeutralButton("只刪除訂閱", (d, w) -> {
-                        SubscriptionStore.delete(this, sub.id, false);
+                        try {
+                            SubscriptionStore.delete(this, sub.id, false);
+                        } catch (IllegalStateException e) {
+                            toast(e.getMessage());
+                            return;
+                        }
                         showSubscriptions();
                     })
                     .setNegativeButton("取消", null).show();
         }));
-        sheet.show();
+        detail.show();
     }
 
     private void refreshStaleSubscriptions() {
@@ -1067,11 +1168,17 @@ public final class MainActivity extends AppCompatActivity {
         enter(Screen.RULES, "分流規則");
         List<ProxyProfile> profiles = ProxyProfileStore.load(this);
         Map<String, RuleSet> sets = ruleSetMap();
+        page.addView(card(0, "應用分流", "已設定 " + AppRouteStore.count(this)
+                + " 個 · 遵循規則、代理、本地直連、禁止連線及 IP 版本", CardStyle.TONAL, this::showAppRoutes));
+        page.addView(card(0, "不使用 VPN 的 App", "已排除 " + VpnExclusions.packages(this).size() + " 個 · 略過所有分流限制",
+                CardStyle.PLAIN, this::editExclusions));
+
+        page.addView(card(R.drawable.ic_rules, "規則集", "已保存 " + sets.size() + " 個 · 管理與更新清單", CardStyle.PLAIN, this::showRuleSets));
         if (routing.mode != Routing.Mode.RULE) {
             page.addView(card(0, "目前是「" + routing.mode.label + "」", "下列規則只在規則模式生效，點一下切換",
                     CardStyle.WARNING, this::chooseMode));
         }
-        muted("由上往下比對，第一條符合的規則決定走向。點一列查看詳情。區域網路一律直連。");
+        muted("應用分流與區網例外優先，其餘依序套用第一條符合的規則。");
         LinearLayout actions = new LinearLayout(this);
         Button add = pillButton("新增規則", true);
         add.setOnClickListener(v -> editRule(-1, RouteRule.TARGET_PROXY));
@@ -1084,7 +1191,7 @@ public final class MainActivity extends AppCompatActivity {
         page.addView(actions);
 
         LinearLayout tools = new LinearLayout(this);
-        tools.setPadding(0, dp(8), 0, 0);
+        tools.setPadding(0, dp(8), 0, dp(4));
         Button dryRun = pillButton("測試規則", false);
         dryRun.setOnClickListener(v -> showRuleDryRun());
         Button versions = pillButton("版本與回退", false);
@@ -1094,7 +1201,6 @@ public final class MainActivity extends AppCompatActivity {
         toolSpacer.setMargins(dp(8), 0, 0, 0);
         tools.addView(versions, toolSpacer);
         page.addView(tools);
-
         int shown = Math.min(routing.rules.size(), MAX_RULE_ROWS);
         int enabledCount = ProxyRuleAdapter.enabledRules(routing).size();
         if (shown > 0) page.addView(sectionLabel("規則（啟用 " + enabledCount + "／全部 " + routing.rules.size() + "）"));
@@ -1112,7 +1218,7 @@ public final class MainActivity extends AppCompatActivity {
                 third = (rule.enabled ? "" : "已停用 · ") + "#" + (i + 1);
             }
             listRow(first, (rule.enabled ? "" : "停用 · ") + rule.match.label + " → " + targetLabel(rule.target, profiles), third,
-                    rule.enabled ? textColor() : mutedColor(), () -> ruleSheet(index));
+                    rule.enabled ? textColor() : mutedColor(), () -> ruleDetails(index));
         }
         if (routing.rules.size() > shown) muted("另有 " + (routing.rules.size() - shown) + " 條規則未列出（仍會生效）。");
         if (routing.rules.isEmpty()) muted("還沒有規則。可以新增一條，或從其他 App 分享網址清單到 Chris Proxy。");
@@ -1120,40 +1226,42 @@ public final class MainActivity extends AppCompatActivity {
         page.addView(sectionLabel("最後"));
         listRow("其餘所有流量（FINAL）", "→ " + targetLabel(routing.finalTarget, profiles), "沒有符合任何規則時",
                 accentColor(), this::chooseFinal);
+        page.addView(sectionLabel("其他工具"));
+        page.addView(card(0, "個人詞庫", vocabulary.entries.size() + " 條，支援匯入及匯出", CardStyle.PLAIN, this::showVocabulary));
     }
 
-    private void ruleSheet(int index) {
+    private void ruleDetails(int index) {
         RouteRule rule = routing.rules.get(index);
         RuleSet set = rule.match == RouteRule.Match.RULE_SET ? RuleSetStore.find(this, rule.value) : null;
-        BottomSheetDialog sheet = sheet();
-        LinearLayout body = sheetBody(sheet, set != null ? set.name : rule.value,
+        AlertDialog detail = dialog().setNegativeButton("關閉", null).create();
+        LinearLayout body = detailBody(detail, set != null ? set.name : rule.value,
                 (rule.enabled ? "啟用" : "停用") + " · " + rule.match.label + " → "
                         + targetLabel(rule.target, ProxyProfileStore.load(this)) + " · 第 " + (index + 1) + " 條");
         body.addView(card(0, rule.enabled ? "停用規則" : "啟用規則",
                 rule.enabled ? "保留位置與內容，但不交給代理執行" : "重新加入代理的有序比對",
                 CardStyle.TONAL, () -> {
-                    sheet.dismiss();
+                    detail.dismiss();
                     ArrayList<RouteRule> rules = new ArrayList<>(routing.rules);
                     rules.set(index, rule.withEnabled(!rule.enabled));
                     saveRouting(routing.withRules(rules), rule.enabled ? "停用規則" : "啟用規則");
                     showRules();
                 }));
-        body.addView(card(0, "編輯", null, CardStyle.TONAL, () -> { sheet.dismiss(); editRule(index, rule.target); }));
+        body.addView(card(0, "編輯", null, CardStyle.TONAL, () -> { detail.dismiss(); editRule(index, rule.target); }));
         if (index > 0) {
-            body.addView(card(0, "移到最上面", null, CardStyle.PLAIN, () -> { sheet.dismiss(); moveRule(index, 0); }));
-            body.addView(card(0, "上移", null, CardStyle.PLAIN, () -> { sheet.dismiss(); moveRule(index, index - 1); }));
+            body.addView(card(0, "移到最上面", null, CardStyle.PLAIN, () -> { detail.dismiss(); moveRule(index, 0); }));
+            body.addView(card(0, "上移", null, CardStyle.PLAIN, () -> { detail.dismiss(); moveRule(index, index - 1); }));
         }
         if (index < routing.rules.size() - 1) {
-            body.addView(card(0, "下移", null, CardStyle.PLAIN, () -> { sheet.dismiss(); moveRule(index, index + 1); }));
+            body.addView(card(0, "下移", null, CardStyle.PLAIN, () -> { detail.dismiss(); moveRule(index, index + 1); }));
         }
         body.addView(card(0, "刪除規則", set != null ? "規則集本身會保留" : null, CardStyle.DANGER, () -> {
-            sheet.dismiss();
+            detail.dismiss();
             ArrayList<RouteRule> rules = new ArrayList<>(routing.rules);
             rules.remove(index);
             saveRouting(routing.withRules(rules));
             showRules();
         }));
-        sheet.show();
+        detail.show();
     }
 
     private void moveRule(int from, int to) {
@@ -1272,6 +1380,10 @@ public final class MainActivity extends AppCompatActivity {
                 domain.setError("至少輸入一個條件");
                 return;
             }
+            if (!address.isEmpty() && ProxyRuleAdapter.literal(address) == null) {
+                ip.setError("請輸入有效的 IPv4 或 IPv6 位址");
+                return;
+            }
             int destinationPort = 0;
             if (!portText.isEmpty()) {
                 try {
@@ -1282,10 +1394,20 @@ public final class MainActivity extends AppCompatActivity {
                     return;
                 }
             }
+            if (!pkg.isEmpty() && VpnExclusions.valid(this, pkg)) {
+                input.dismiss();
+                dialog().setTitle("已排除 VPN").setMessage("這個 App 不經過 Chris Proxy。")
+                        .setPositiveButton("知道了", null).show();
+                return;
+            }
+            AppRoute app = AppRouteStore.load(this, false).get(pkg);
+            String ssid = SsidResolver.currentSsid(this);
+            boolean exception = !ssid.startsWith("<") && policy.directSsids.contains(ssid.trim());
             ProxyRuleAdapter.Result result = ProxyRuleAdapter.dryRun(routing,
-                    new ProxyRuleAdapter.Sample(d, address, pkg, destinationPort), RuleSetStore.loadEntries(this));
+                    new ProxyRuleAdapter.Sample(d, address, pkg, destinationPort), RuleSetStore.loadEntries(this),
+                    app, exception);
             input.dismiss();
-            String title = result.rule == null ? "使用 FINAL" : "符合第 " + (result.ruleIndex + 1) + " 條";
+            String title = result.rule == null ? "分流試算" : "符合第 " + (result.ruleIndex + 1) + " 條";
             String message = result.explanation + "\n去向：" + targetLabel(result.target, ProxyProfileStore.load(this));
             dialog().setTitle(title).setMessage(message).setPositiveButton("知道了", null).show();
         }));
@@ -1375,7 +1497,7 @@ public final class MainActivity extends AppCompatActivity {
         for (int i = 0; i < shown; i++) {
             VocabularyEntry entry = visible.get(i);
             listRow(entry.term, VocabularyUiModel.detail(entry), "#" + (i + 1),
-                    entry.enabled ? textColor() : mutedColor(), () -> vocabularySheet(entry));
+                    entry.enabled ? textColor() : mutedColor(), () -> vocabularyDetails(entry));
         }
         if (visible.size() > shown) muted("另有 " + (visible.size() - shown) + " 條未顯示；可用搜尋縮小範圍。");
         if (visible.isEmpty()) muted(vocabulary.entries.isEmpty()
@@ -1383,21 +1505,21 @@ public final class MainActivity extends AppCompatActivity {
                 : "沒有符合搜尋條件的詞條。");
     }
 
-    private void vocabularySheet(VocabularyEntry entry) {
-        BottomSheetDialog sheet = sheet();
-        LinearLayout body = sheetBody(sheet, entry.term, VocabularyUiModel.detail(entry));
+    private void vocabularyDetails(VocabularyEntry entry) {
+        AlertDialog detail = dialog().setNegativeButton("關閉", null).create();
+        LinearLayout body = detailBody(detail, entry.term, VocabularyUiModel.detail(entry));
         body.addView(card(0, entry.enabled ? "停用詞條" : "啟用詞條",
                 entry.enabled ? "匯出時略過，但保留內容與版本" : "重新納入 Fcitx／Rime 匯出",
                 CardStyle.TONAL, () -> {
-                    sheet.dismiss();
+                    detail.dismiss();
                     ArrayList<VocabularyEntry> entries = new ArrayList<>(vocabulary.entries);
                     int index = vocabularyIndex(entry.id);
                     if (index >= 0) entries.set(index, entry.withEnabled(!entry.enabled));
                     saveVocabulary(entries, entry.enabled ? "停用詞條" : "啟用詞條");
                 }));
-        body.addView(card(0, "編輯", null, CardStyle.PLAIN, () -> { sheet.dismiss(); editVocabulary(entry); }));
+        body.addView(card(0, "編輯", null, CardStyle.PLAIN, () -> { detail.dismiss(); editVocabulary(entry); }));
         body.addView(card(0, "刪除詞條", "刪除前會保留可回退版本", CardStyle.DANGER, () -> {
-            sheet.dismiss();
+            detail.dismiss();
             dialog().setTitle("刪除這個詞條？")
                     .setMessage("可從「版本與回退」復原。")
                     .setPositiveButton("刪除", (d, w) -> {
@@ -1406,7 +1528,7 @@ public final class MainActivity extends AppCompatActivity {
                         saveVocabulary(entries, "刪除詞條");
                     }).setNegativeButton("取消", null).show();
         }));
-        sheet.show();
+        detail.show();
     }
 
     private void editVocabulary(VocabularyEntry existing) {
@@ -1550,6 +1672,228 @@ public final class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void showAppRoutes() {
+        enter(Screen.APPS, "應用分流");
+        Map<String, AppRoute> saved = AppRouteStore.load(this, true);
+        page.addView(card(0, "選擇 App", "搜尋名稱或套件名，分別設定連線方式與 IP 版本",
+                CardStyle.PRIMARY, this::pickRoutingApp));
+        muted("一般 App 預設遵循規則，允許 IPv4 和 IPv6。只在 VPN 運行且可辨識來源 App 時生效。");
+        if (Build.VERSION.SDK_INT < 29) muted("舊版 Android 可能無法辨識部分連線的來源 App。");
+        if (!saved.isEmpty()) page.addView(sectionLabel("個別設定（" + saved.size() + "）"));
+        for (Map.Entry<String, AppRoute> entry : saved.entrySet()) {
+            String pkg = entry.getKey();
+            AppRoute route = entry.getValue();
+            String name = pkg;
+            try {
+                PackageManager pm = getPackageManager();
+                name = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
+            } catch (PackageManager.NameNotFoundException | SecurityException ignored) { }
+            final String label = name;
+            listRow(label, route == null ? "未套用 · 點按重新確認或移除" : route.summary(), pkg,
+                    route == null ? amberColor() : route.path == AppRoute.Path.BLOCK ? dangerColor() : textColor(),
+                    () -> editAppRoute(pkg, label));
+        }
+        page.addView(sectionLabel("套用順序"));
+        muted("禁止連線與 IP 版本限制優先，包含區域網路及 Wi-Fi 例外。允許的區網和例外 Wi-Fi 流量維持直連。");
+        muted("本地直連仍由 VPN 處理。使用代理會走目前節點，全部直連模式下暫停代理。廣告過濾仍依設定生效。");
+        page.addView(card(0, "不使用 VPN 的 App", "已排除 " + VpnExclusions.packages(this).size()
+                + " 個 · 略過 VPN、分流及過濾", CardStyle.PLAIN, this::editExclusions));
+    }
+
+    private void pickRoutingApp() {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        EditText query = field("搜尋 App 或套件名", true);
+        body.addView(query);
+        TextView status = text("正在讀取已安裝的 App…", 13, mutedColor());
+        body.addView(status);
+        android.widget.ListView list = new android.widget.ListView(this);
+        body.addView(list, new LinearLayout.LayoutParams(-1, dp(360), 1));
+        AlertDialog picker = dialog().setTitle("選擇 App").setView(padded(body))
+                .setNegativeButton("取消", null).show();
+        PackageManager pm = getPackageManager();
+        new Thread(() -> {
+            List<String[]> installed = new ArrayList<>();
+            try {
+                for (android.content.pm.ApplicationInfo info : pm.getInstalledApplications(0)) {
+                    String pkg = info.packageName;
+                    if (getPackageName().equals(pkg)
+                            || pm.checkPermission(Manifest.permission.INTERNET, pkg) != PackageManager.PERMISSION_GRANTED) continue;
+                    String label = info.loadLabel(pm).toString();
+                    installed.add(new String[]{pkg, label, (info.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0 ? "system" : ""});
+                }
+            } catch (RuntimeException unavailable) {
+                runOnUiThread(() -> { if (picker.isShowing()) status.setText(R.string.app_route_picker_error); });
+                return;
+            }
+            installed.sort((a, b) -> a[2].equals(b[2]) ? a[1].compareToIgnoreCase(b[1]) : a[2].compareTo(b[2]));
+            runOnUiThread(() -> {
+                if (!picker.isShowing() || isDestroyed() || isFinishing()) return;
+                List<String[]> shown = new ArrayList<>();
+                ArrayAdapter<String> labels = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1);
+                list.setAdapter(labels);
+                Runnable filter = () -> {
+                    String term = query.getText().toString().trim().toLowerCase(Locale.ROOT);
+                    shown.clear();
+                    labels.setNotifyOnChange(false);
+                    labels.clear();
+                    for (String[] app : installed) {
+                        if (!app[0].toLowerCase(Locale.ROOT).contains(term)
+                                && !app[1].toLowerCase(Locale.ROOT).contains(term)) continue;
+                        shown.add(app);
+                        labels.add(app[1] + (app[2].isEmpty() ? "" : " · 系統") + "\n" + app[0]);
+                    }
+                    labels.notifyDataSetChanged();
+                    status.setText(shown.isEmpty() ? "沒有符合的 App" : "有網路權限的 App（" + shown.size() + "）");
+                    list.setSelection(0);
+                };
+                query.addTextChangedListener(new android.text.TextWatcher() {
+                    public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                    public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                    public void afterTextChanged(android.text.Editable s) { filter.run(); }
+                });
+                filter.run();
+                list.setOnItemClickListener((parent, view, index, id) -> {
+                    String[] app = shown.get(index);
+                    picker.dismiss();
+                    editAppRoute(app[0], app[1]);
+                });
+            });
+        }, "app-route-picker").start();
+    }
+
+    private void editAppRoute(String pkg, String label) {
+        String signer = VpnExclusions.identity(this, pkg);
+        boolean saved = AppRouteStore.contains(this, pkg);
+        boolean excluded = VpnExclusions.valid(this, pkg);
+        AlertDialog.Builder editor = dialog().setTitle(label).setNegativeButton("取消", null);
+        if (saved) editor.setNeutralButton("恢復預設", (d, i) -> {
+            AppRouteStore.reset(this, pkg);
+            applyChange();
+            showAppRoutes();
+        });
+        if (excluded || signer.isEmpty()) {
+            editor.setMessage(pkg + (excluded ? "\n\n這個 App 已排除在 VPN 外，請先移除排除。"
+                    : "\n\n無法核對 App 身分，或與其他 App 共用 UID，無法單獨分流。"));
+            if (excluded) editor.setPositiveButton("管理排除", (d, i) -> editExclusions());
+            editor.show();
+            return;
+        }
+        AppRoute current = AppRouteStore.read(this, pkg, signer);
+        boolean changed = saved && current == null;
+        if (current == null) current = AppRoute.DEFAULT;
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.addView(text(pkg, 13, mutedColor()));
+        if (changed) form.addView(text("App 身分已變更，請重新選擇設定。", 14, amberColor()));
+        AppRoute.Path[] paths = AppRoute.Path.values();
+        AppRoute.Family[] families = AppRoute.Family.values();
+        String[] pathNames = new String[paths.length];
+        String[] familyNames = new String[families.length];
+        for (int i = 0; i < paths.length; i++) pathNames[i] = paths[i].label;
+        for (int i = 0; i < families.length; i++) familyNames[i] = families[i].label;
+        Spinner path = spinner(pathNames);
+        Spinner family = spinner(familyNames);
+        path.setSelection(current.path.ordinal());
+        family.setSelection(current.family.ordinal());
+        form.addView(sectionLabel("連線方式"));
+        form.addView(path);
+        TextView detail = text("", 14, mutedColor());
+        form.addView(detail);
+        View ipLabel = sectionLabel("目的 IP 版本");
+        form.addView(ipLabel);
+        form.addView(family);
+        TextView hint = text("限制這個 App 的目的位址，不會改變代理伺服器的連線或出口版本。", 13, mutedColor());
+        form.addView(hint);
+        path.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            public void onNothingSelected(AdapterView<?> parent) {}
+            public void onItemSelected(AdapterView<?> parent, View view, int i, long id) {
+                switch (paths[i]) {
+                    case FOLLOW: detail.setText(R.string.app_route_follow); break;
+                    case PROXY: detail.setText(R.string.app_route_proxy); break;
+                    case DIRECT: detail.setText(R.string.app_route_direct); break;
+                    case BLOCK: detail.setText(R.string.app_route_block); break;
+                }
+                int visible = paths[i] == AppRoute.Path.BLOCK ? View.GONE : View.VISIBLE;
+                ipLabel.setVisibility(visible);
+                family.setVisibility(visible);
+                hint.setVisibility(visible);
+            }
+        });
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(padded(form));
+        editor.setView(scroll).setPositiveButton("儲存", (d, i) -> {
+            AppRoute next = new AppRoute(paths[path.getSelectedItemPosition()], families[family.getSelectedItemPosition()]);
+            if (!AppRouteStore.save(this, pkg, signer, next)) {
+                toast("App 身分或 VPN 排除設定已變更，未儲存。");
+                return;
+            }
+            applyChange();
+            showAppRoutes();
+        }).show();
+    }
+
+    private void editExclusions() {
+        List<String> existing = VpnExclusions.packages(this);
+        String[] rows = new String[existing.size() + 1];
+        rows[0] = "新增排除的 App";
+        for (int i = 0; i < existing.size(); i++) {
+            String pkg = existing.get(i);
+            rows[i + 1] = pkg + (VpnExclusions.valid(this, pkg) ? "\n點按可移除排除" : "\n未套用，請重新確認 App 身分");
+        }
+        dialog().setTitle("不使用 VPN 的 App")
+                .setItems(rows, (d, item) -> {
+                    if (item == 0) { addExclusion(); return; }
+                    String pkg = existing.get(item - 1);
+                    dialog().setTitle("恢復交由 VPN 處理？")
+                            .setMessage(pkg + "\n\n原本的分流規則會繼續生效。")
+                            .setPositiveButton("移除排除", (a, b) -> {
+                                VpnExclusions.remove(this, pkg);
+                                refreshExclusions();
+                            }).setNegativeButton("取消", null).show();
+                }).setNegativeButton("關閉", null).show();
+    }
+
+    private void refreshExclusions() {
+        applyChange();
+        if (screen == Screen.APPS) showAppRoutes(); else showRules();
+        toast("已更新，重新連線後套用。");
+    }
+
+    private void addExclusion() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(22), dp(8), dp(22), 0);
+        EditText input = field("App 套件名", true);
+        form.addView(input);
+        Button pick = pillButton("從已安裝的 App 選擇", false);
+        pick.setOnClickListener(v -> pickApp(input));
+        form.addView(pick);
+        AlertDialog editor = dialog().setTitle("新增排除的 App")
+                .setView(form).setPositiveButton("下一步", null).setNegativeButton("取消", null).create();
+        editor.setOnShowListener(x -> editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String pkg = input.getText().toString().trim();
+            if (AppRouteStore.contains(this, pkg)) {
+                input.setError("請先在應用分流中將這個 App 恢復預設");
+                return;
+            }
+            String identity = VpnExclusions.identity(this, pkg);
+            if (identity.isEmpty()) {
+                input.setError("請選擇已安裝、使用獨立 UID 的其他 App");
+                return;
+            }
+            editor.dismiss();
+            dialog().setTitle("讓這個 App 直接連網？")
+                    .setMessage(pkg + "\n\n所有網路都會略過 Chris Proxy 的 VPN、分流與過濾。目的地能看到原網路出口。可從排除清單恢復。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("排除這個 App", (a, b) -> {
+                        if (VpnExclusions.add(this, pkg, identity)) refreshExclusions();
+                        else toast("App 身分已變更，未排除。");
+                    }).show();
+        }));
+        editor.show();
+    }
+
     private void pickApp(EditText target) {
         PackageManager pm = getPackageManager();
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
@@ -1644,29 +1988,29 @@ public final class MainActivity extends AppCompatActivity {
                     : set.updatable() ? "更新於 " + ago(set.updatedAt) + " · " + Uri.parse(set.url).getHost()
                     : "本機清單 · 匯入於 " + ago(set.updatedAt);
             listRow(set.name, set.count + " 條 · " + (used.length() == 0 ? "未使用" : "→ " + used),
-                    third, set.error.isEmpty() ? textColor() : dangerColor(), () -> ruleSetSheet(set));
+                    third, set.error.isEmpty() ? textColor() : dangerColor(), () -> ruleSetDetails(set));
         }
     }
 
-    private void ruleSetSheet(RuleSet set) {
-        BottomSheetDialog sheet = sheet();
-        LinearLayout body = sheetBody(sheet, set.name, set.updatable() ? set.url : set.count + " 條項目，本機清單");
+    private void ruleSetDetails(RuleSet set) {
+        AlertDialog detail = dialog().setNegativeButton("關閉", null).create();
+        LinearLayout body = detailBody(detail, set.name, set.updatable() ? set.url : set.count + " 條項目，本機清單");
         boolean used = false;
         for (RouteRule rule : routing.rules) if (rule.match == RouteRule.Match.RULE_SET && rule.value.equals(set.id)) used = true;
         if (!used) {
             body.addView(card(0, "加入分流規則", "選擇整份清單的走向", CardStyle.PRIMARY, () -> {
-                sheet.dismiss();
+                detail.dismiss();
                 chooseTarget("「" + set.name + "」的走向", RouteRule.TARGET_PROXY, target -> addRuleSetRule(set, target));
             }));
         }
         if (set.updatable()) {
             body.addView(card(0, "立即更新", "上次：" + ago(set.updatedAt), CardStyle.TONAL, () -> {
-                sheet.dismiss();
+                detail.dismiss();
                 refreshRuleSets(Collections.singletonList(set));
             }));
         }
         body.addView(card(0, "重新命名", null, CardStyle.PLAIN, () -> {
-            sheet.dismiss();
+            detail.dismiss();
             EditText input = field("名稱", true);
             input.setText(set.name);
             dialog().setTitle("重新命名").setView(padded(input))
@@ -1677,7 +2021,7 @@ public final class MainActivity extends AppCompatActivity {
                     .setNegativeButton("取消", null).show();
         }));
         body.addView(card(0, "刪除規則集", "使用它的規則也會一併移除", CardStyle.DANGER, () -> {
-            sheet.dismiss();
+            detail.dismiss();
             dialog().setTitle("刪除「" + set.name + "」？")
                     .setPositiveButton("刪除", (d, w) -> {
                         ArrayList<RouteRule> rules = new ArrayList<>();
@@ -1690,7 +2034,7 @@ public final class MainActivity extends AppCompatActivity {
                     })
                     .setNegativeButton("取消", null).show();
         }));
-        sheet.show();
+        detail.show();
     }
 
     private void addRuleSetRule(RuleSet set, String target) {
@@ -1812,7 +2156,8 @@ public final class MainActivity extends AppCompatActivity {
             return;
         }
         if (trimmed.matches("(?i)https?://\\S+") ) {
-            importUrlDialog(trimmed);
+            if (RuleSetStore.isHttpsUrl(trimmed)) importUrlDialog(trimmed);
+            else toast("請輸入有效的 HTTPS 網址");
             return;
         }
         showImport(new ImportDraft("來自" + source, "", RuleListParser.parse(trimmed), source));
@@ -1841,12 +2186,13 @@ public final class MainActivity extends AppCompatActivity {
                 if ("chrisproxy".equals(data.getScheme()) && "config".equals(data.getHost())) {
                     String url = data.getQueryParameter("url");
                     showSettings();
-                    if (url != null) importConfigUrl(url);
+                    if (RuleSetStore.isHttpsUrl(url)) urlConfigDialog(url);
+                    else toast("請提供有效的 HTTPS 設定網址");
                     return true;
                 }
                 if ("chrisproxy".equals(data.getScheme())) {
                     String url = data.getQueryParameter("url");
-                    if (url == null || !(url.startsWith("https://") || url.startsWith("http://"))) {
+                    if (!RuleSetStore.isHttpsUrl(url)) {
                         toast("匯入連結缺少有效的清單網址");
                         return false;
                     }
@@ -1989,8 +2335,28 @@ public final class MainActivity extends AppCompatActivity {
 
     private void showSettings() {
         enter(Screen.SETTINGS, "設定");
-        page.addView(sectionLabel("這支手機"));
-        page.addView(card(0, "名稱：" + deviceName(), "首頁問候與掃碼轉移時顯示", CardStyle.PLAIN, this::editDeviceName));
+        page.addView(sectionLabel("網路"));
+        page.addView(card(0, "在這些 Wi-Fi 全部直連", policy.directSsids.isEmpty()
+                ? "例如公司或家裡的網路；離開後自動恢復代理" : policy.directSsids.size() + " 個網路；離開後自動恢復代理",
+                CardStyle.PLAIN, this::showSsids));
+
+        page.addView(card(0, "App 內私人 DNS", policy.privateDns.isEmpty() ? "使用系統 DNS" : policy.privateDns,
+                CardStyle.PLAIN, this::editPrivateDns));
+
+        page.addView(sectionLabel("廣告過濾"));
+        page.addView(card(0, "廣告過濾範圍", policy.adScope.label, CardStyle.PLAIN, this::chooseAdScope));
+        page.addView(card(0, "廣告網域清單", policy.blockedDomains.isEmpty()
+                ? "尚未加入網域" : "已加入 " + policy.blockedDomains.size() + " 個網域",
+                CardStyle.PLAIN, this::adblockActions));
+
+        page.addView(sectionLabel("斷線保護"));
+        page.addView(card(0, "Android 系統 VPN 設定",
+                "建議開啟「一律啟用 VPN」和「封鎖未使用 VPN 的連線」。系統封鎖會影響排除 VPN 的 App。",
+                CardStyle.TONAL, () -> {
+                    try { startActivity(new Intent(Settings.ACTION_VPN_SETTINGS)); }
+                    catch (ActivityNotFoundException | SecurityException error) { toast("請從系統設定開啟 VPN"); }
+                }));
+        muted("透過 Cloudflare 或 Google 定期驗證 HTTPS。代理失敗時保留 VPN，不自動改為直連。");
 
         page.addView(sectionLabel("外觀"));
         String[] modes = {"system", "light", "dark"};
@@ -2007,19 +2373,8 @@ public final class MainActivity extends AppCompatActivity {
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
 
-        page.addView(sectionLabel("Wi-Fi"));
-        page.addView(card(0, "在這些 Wi-Fi 全部直連", policy.directSsids.isEmpty()
-                ? "例如公司或家裡的網路；離開後自動恢復代理" : policy.directSsids.size() + " 個網路；離開後自動恢復代理",
-                CardStyle.PLAIN, this::showSsids));
 
-        page.addView(sectionLabel("DNS"));
-        page.addView(card(0, "App 內私人 DNS", policy.privateDns.isEmpty() ? "使用系統 DNS" : policy.privateDns,
-                CardStyle.PLAIN, this::editPrivateDns));
-
-        page.addView(sectionLabel("廣告過濾"));
-        page.addView(card(0, "廣告網域清單", policy.blockedDomains.isEmpty()
-                ? "未啟用；只封鎖網域，不解密 HTTPS" : policy.blockedDomains.size() + " 個網域會被封鎖",
-                CardStyle.PLAIN, this::adblockActions));
+        page.addView(card(0, "名稱：" + deviceName(), "掃碼轉移時顯示給另一支手機", CardStyle.PLAIN, this::editDeviceName));
 
         page.addView(sectionLabel("App 設定檔"));
         page.addView(card(0, "匯入設定", "掃描另一支手機、文件、JSON、瀏覽器／網址", CardStyle.PLAIN, this::importConfigMenu));
@@ -2031,7 +2386,7 @@ public final class MainActivity extends AppCompatActivity {
         page.addView(card(0, "分享運行記錄", "App 與核心記錄，不含節點原文或密鑰", CardStyle.PLAIN, this::shareLogs));
 
         page.addView(sectionLabel("關於"));
-        page.addView(card(0, "檢查更新", "目前版本 " + versionName(), CardStyle.PLAIN, () -> new ProxyUpdater(this).check()));
+        page.addView(card(0, "檢查更新", "目前版本 " + versionName(), CardStyle.PLAIN, updater::check));
         page.addView(card(0, "更新伺服器", UpdatePolicy.getUpdateUrl(this).isEmpty() ? "尚未設定" : UpdatePolicy.getUpdateUrl(this),
                 CardStyle.PLAIN, this::editUpdateServer));
         TextView version = text("Chris Proxy " + versionName(), 14, mutedColor());
@@ -2074,7 +2429,7 @@ public final class MainActivity extends AppCompatActivity {
                             return;
                         }
                     }
-                    new ProxyUpdater(this).check(value);
+                    updater.check(value);
                 })
                 .setNegativeButton("取消", null)
                 .show();
@@ -2091,7 +2446,7 @@ public final class MainActivity extends AppCompatActivity {
 
     private void showSsids() {
         enter(Screen.SSIDS, "Wi-Fi 例外");
-        muted("VPN 保持開啟：連上這些 Wi-Fi 時所有流量自動直連，關掉 Wi-Fi 或換到其他網路就自動恢復代理，不用手動切換。名稱需完全一致（區分大小寫），且需要位置權限才能讀取 Wi-Fi 名稱。");
+        muted("VPN 保持開啟：連上這些 Wi-Fi 時允許的流量自動直連，關掉 Wi-Fi 或換到其他網路就自動恢復代理，不用手動切換。名稱需完全一致（區分大小寫），且需要位置權限才能讀取 Wi-Fi 名稱。");
         String current = SsidResolver.currentSsid(this);
         if (!current.startsWith("<")) {
             page.addView(card(0, "加入目前的 Wi-Fi", current, CardStyle.PRIMARY, () -> addSsid(current)));
@@ -2128,14 +2483,27 @@ public final class MainActivity extends AppCompatActivity {
         showSsids();
     }
 
+    private void chooseAdScope() {
+        Policy.AdScope[] scopes = Policy.AdScope.values();
+        String[] labels = new String[scopes.length];
+        for (int i = 0; i < scopes.length; i++) labels[i] = scopes[i].label;
+        dialog().setTitle("廣告過濾範圍")
+                .setSingleChoiceItems(labels, policy.adScope.ordinal(), (d, which) -> {
+                    savePolicy(new Policy(policy.mode, policy.directSsids, policy.directDomains,
+                            policy.proxyDomains, policy.blockedDomains, policy.privateDns, scopes[which]));
+                    d.dismiss();
+                    showSettings();
+                }).setNegativeButton("取消", null).show();
+    }
+
     private Policy withSsids(LinkedHashSet<String> ssids) {
         return new Policy(policy.mode, ssids, policy.directDomains, policy.proxyDomains,
-                policy.blockedDomains, policy.privateDns);
+                policy.blockedDomains, policy.privateDns, policy.adScope);
     }
 
     private Policy withBlocked(LinkedHashSet<String> blocked) {
         return new Policy(policy.mode, policy.directSsids, policy.directDomains,
-                policy.proxyDomains, blocked, policy.privateDns);
+                policy.proxyDomains, blocked, policy.privateDns, policy.adScope);
     }
 
     private void editPrivateDns() {
@@ -2154,7 +2522,7 @@ public final class MainActivity extends AppCompatActivity {
                 return;
             }
             savePolicy(new Policy(policy.mode, policy.directSsids, policy.directDomains,
-                    policy.proxyDomains, policy.blockedDomains, value));
+                    policy.proxyDomains, policy.blockedDomains, value, policy.adScope));
             AppLogger.log(this, "INFO", value.isEmpty() ? "私人 DNS 已停用" : "私人 DNS 已更新");
             d.dismiss();
             showSettings();
@@ -2242,11 +2610,12 @@ public final class MainActivity extends AppCompatActivity {
 
     private void showLogs() {
         enter(Screen.LOGS, "運行記錄");
-        TextView log = text(AppLogger.tail(this, 12000), 12, textColor());
+        TextView log = text(AppLogger.tail(this, 12000), 14, textColor());
+        log.setLineSpacing(dp(3), 1.08f);
         log.setTypeface(Typeface.MONOSPACE);
         log.setTextIsSelectable(true);
         page.addView(log);
-        pageScroll.post(() -> pageScroll.fullScroll(View.FOCUS_DOWN));
+        pageScroll.post(() -> { if (screen == Screen.LOGS) pageScroll.fullScroll(View.FOCUS_DOWN); });
     }
 
     // ------------------------------------------------------- config transfer
@@ -2258,7 +2627,7 @@ public final class MainActivity extends AppCompatActivity {
                     if (which == 0) launchScanner("掃描舊手機上的轉移 QR");
                     else if (which == 1) openFile(REQUEST_CONFIG_FILE);
                     else if (which == 2) pasteConfigDialog();
-                    else urlConfigDialog();
+                    else urlConfigDialog("");
                 })
                 .setNegativeButton("取消", null).show();
     }
@@ -2498,8 +2867,9 @@ public final class MainActivity extends AppCompatActivity {
     private byte[] exportJsonBytes() {
         try {
             return new org.json.JSONObject(TransferBundle.build(this)).toString(2).getBytes(StandardCharsets.UTF_8);
-        } catch (org.json.JSONException e) {
-            throw new IllegalStateException(e);
+        } catch (Exception e) {
+            toast("無法讀取完整設定，導出已取消");
+            return null;
         }
     }
 
@@ -2514,9 +2884,10 @@ public final class MainActivity extends AppCompatActivity {
                 .setNegativeButton("取消", null).show();
     }
 
-    private void urlConfigDialog() {
+    private void urlConfigDialog(String source) {
         EditText input = field("https://…/chris-proxy.cpx 或 .json", true);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        input.setText(source);
         dialog().setTitle("從網址下載設定")
                 .setMessage("加密設定檔下載後仍需要轉移碼。")
                 .setView(padded(input))
@@ -2671,7 +3042,7 @@ public final class MainActivity extends AppCompatActivity {
         EditText input = field(deviceName(), true);
         input.setText(getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_DEVICE_NAME, ""));
         dialog().setTitle("這支手機的名稱")
-                .setMessage("顯示在首頁問候，以及掃碼轉移時給另一支手機辨認。留空使用系統裝置名稱。")
+                .setMessage("掃碼轉移時供另一支手機辨認。留空使用系統裝置名稱。")
                 .setView(padded(input))
                 .setPositiveButton("儲存", (d, w) -> {
                     String value = input.getText().toString().trim();
@@ -2790,17 +3161,19 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void startProxyService() {
-        Intent service = new Intent(this, ProxyVpnService.class);
+        Intent service = new Intent(this, ProxyVpnService.class).setAction(ProxyVpnService.ACTION_START);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(service); else startService(service);
         AppLogger.log(this, "INFO", "已提交 VPN 前景服務啟動請求");
-        handler.postDelayed(this::showHome, 150);
-        handler.postDelayed(() -> measureLatency(true), 3000);
+        handler.postDelayed(() -> { if (screen == Screen.HOME) showHome(); }, 150);
+        handler.postDelayed(() -> {
+            if (ProxyVpnService.state() == ProxyVpnService.State.RUNNING) measureLatency(true);
+        }, 3000);
     }
 
     private void stopProxy() {
         ProxyVpnService.stop(this);
         AppLogger.log(this, "INFO", "使用者停止服務");
-        handler.postDelayed(() -> { measureLatency(); showHome(); }, 150);
+        handler.postDelayed(() -> { if (screen == Screen.HOME) showHome(); }, 150);
     }
 
     /** Pushes the saved state into a running VPN without disconnecting. */
@@ -2885,7 +3258,7 @@ public final class MainActivity extends AppCompatActivity {
     private void muted(String value) {
         TextView view = text(value, 14, mutedColor());
         view.setLineSpacing(0, 1.2f);
-        view.setPadding(dp(2), 0, 0, dp(10));
+        view.setPadding(0, dp(12), 0, dp(12));
         page.addView(view);
     }
 
@@ -2908,7 +3281,7 @@ public final class MainActivity extends AppCompatActivity {
     private void listRow(String first, String second, String third, int firstColor, Runnable action) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(10), dp(12), dp(10));
+        row.setPadding(dp(16), dp(14), dp(14), dp(14));
         row.setMinimumHeight(dp(64));
         GradientDrawable shape = new GradientDrawable();
         shape.setCornerRadius(dp(14));
@@ -2917,18 +3290,20 @@ public final class MainActivity extends AppCompatActivity {
         row.setBackground(new RippleDrawable(ColorStateList.valueOf((textColor() & 0x00FFFFFF) | 0x22000000), shape, null));
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
-        TextView a = text(first, 15, firstColor);
+        TextView a = text(first, 16, firstColor);
         a.setTypeface(null, Typeface.BOLD);
-        a.setSingleLine(true);
+        a.setMaxLines(2);
         a.setEllipsize(TextUtils.TruncateAt.END);
         texts.addView(a);
-        TextView b = text(second, 13, textColor());
-        b.setSingleLine(true);
+        TextView b = text(second, 14, textColor());
+        b.setPadding(0, dp(4), dp(8), 0);
+        b.setMaxLines(2);
         b.setEllipsize(TextUtils.TruncateAt.END);
         texts.addView(b);
         if (third != null && !third.isEmpty()) {
-            TextView c = text(third, 12, mutedColor());
-            c.setSingleLine(true);
+            TextView c = text(third, 14, mutedColor());
+            c.setPadding(0, dp(4), dp(8), 0);
+            c.setMaxLines(2);
             c.setEllipsize(TextUtils.TruncateAt.END);
             texts.addView(c);
         }
@@ -2939,9 +3314,9 @@ public final class MainActivity extends AppCompatActivity {
         row.setClickable(true);
         row.setFocusable(true);
         row.setOnClickListener(v -> action.run());
-        row.setContentDescription(first + "，" + second);
+        row.setContentDescription(first + "，" + second + (TextUtils.isEmpty(third) ? "" : "，" + third));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(0, dp(3), 0, dp(3));
+        lp.setMargins(0, dp(5), 0, dp(5));
         page.addView(row, lp);
     }
 
@@ -2959,7 +3334,7 @@ public final class MainActivity extends AppCompatActivity {
         boolean big = style == CardStyle.PRIMARY || style == CardStyle.TONAL || style == CardStyle.WARNING;
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(18), dp(big ? 16 : 14), dp(14), dp(big ? 16 : 14));
+        row.setPadding(dp(16), dp(big ? 16 : 14), dp(14), dp(big ? 16 : 14));
         row.setMinimumHeight(dp(big ? 64 : 56));
         GradientDrawable shape = new GradientDrawable();
         shape.setCornerRadius(dp(16));
@@ -2980,9 +3355,9 @@ public final class MainActivity extends AppCompatActivity {
         if (big) t.setTypeface(null, Typeface.BOLD);
         texts.addView(t);
         if (subtitle != null && !subtitle.isEmpty()) {
-            TextView s = text(subtitle, 13, sub);
-            s.setAlpha(big ? 0.85f : 1f);
-            s.setPadding(0, dp(2), 0, 0);
+            TextView s = text(subtitle, 14, sub);
+            s.setLineSpacing(0, 1.12f);
+            s.setPadding(0, dp(4), dp(10), 0);
             texts.addView(s);
         }
         row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
@@ -3004,6 +3379,7 @@ public final class MainActivity extends AppCompatActivity {
         Button button = new Button(this);
         button.setText(label);
         button.setAllCaps(false);
+        button.setTextSize(15);
         button.setTextColor(primary ? onAccentColor() : onRaisedColor());
         GradientDrawable shape = new GradientDrawable();
         shape.setCornerRadius(dp(24));
@@ -3013,36 +3389,20 @@ public final class MainActivity extends AppCompatActivity {
         return button;
     }
 
-    private BottomSheetDialog sheet() {
-        return new BottomSheetDialog(this);
-    }
-
-    private LinearLayout sheetBody(BottomSheetDialog sheet, String heading, String subtitle) {
+    private LinearLayout detailBody(AlertDialog dialog, String heading, String subtitle) {
+        dialog.setTitle(heading);
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(20), dp(20), dp(20), dp(24));
-        TextView h = text(heading, 19, textColor());
-        h.setTypeface(null, Typeface.BOLD);
-        body.addView(h);
+        body.setPadding(dp(18), dp(12), dp(18), dp(4));
         if (subtitle != null) {
             TextView s = text(subtitle, 13, mutedColor());
-            s.setPadding(0, dp(4), 0, dp(12));
+            s.setPadding(dp(4), 0, dp(4), dp(12));
             s.setTextIsSelectable(true);
             body.addView(s);
         }
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(surfaceColor());
-        float r = dp(24);
-        bg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackground(bg);
-        scroll.setClipToOutline(true);
         scroll.addView(body);
-        sheet.setContentView(scroll);
-        sheet.setOnShowListener(ignored -> {
-            View container = sheet.findViewById(com.google.android.material.R.id.design_bottom_sheet);
-            if (container != null) container.setBackgroundColor(Color.TRANSPARENT);
-        });
+        dialog.setView(scroll);
         return body;
     }
 
@@ -3141,10 +3501,10 @@ public final class MainActivity extends AppCompatActivity {
     private int surfaceColor() { return uiDark() ? Color.rgb(27, 35, 45) : Color.WHITE; }
     private int raisedColor() { return uiDark() ? Color.rgb(30, 47, 77) : Color.rgb(225, 233, 251); }
     private int onRaisedColor() { return uiDark() ? Color.rgb(201, 218, 255) : Color.rgb(29, 63, 138); }
-    private int accentColor() { return uiDark() ? Color.rgb(141, 180, 255) : Color.rgb(52, 103, 214); }
+    private int accentColor() { return uiDark() ? Color.rgb(157, 191, 255) : Color.rgb(39, 89, 188); }
     private int onAccentColor() { return uiDark() ? Color.rgb(11, 29, 63) : Color.WHITE; }
     private int textColor() { return uiDark() ? Color.rgb(238, 243, 248) : Color.rgb(24, 33, 43); }
-    private int mutedColor() { return uiDark() ? Color.rgb(168, 180, 194) : Color.rgb(91, 104, 120); }
+    private int mutedColor() { return uiDark() ? Color.rgb(182, 194, 208) : Color.rgb(78, 93, 110); }
     private int lineColor() { return uiDark() ? Color.rgb(52, 64, 77) : Color.rgb(221, 227, 234); }
     private int warningSurface() { return uiDark() ? Color.rgb(61, 42, 0) : Color.rgb(255, 239, 214); }
     private int warningText() { return uiDark() ? Color.rgb(255, 221, 176) : Color.rgb(92, 57, 0); }

@@ -26,8 +26,11 @@ public final class ProxyProfile {
      */
     public String id() {
         try {
+            // Changing the WARP first hop must preserve rule references.
+            String identity = WarpConfig.via(rawConfig) == null ? rawConfig
+                    : WarpConfig.withVia(rawConfig, WarpConfig.DIRECT);
             byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(rawConfig.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    .digest(identity.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             StringBuilder hex = new StringBuilder();
             for (int i = 0; i < 6; i++) hex.append(String.format(Locale.ROOT, "%02x", digest[i]));
             return hex.toString();

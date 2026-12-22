@@ -27,7 +27,7 @@ public final class TransferBundle {
             JSONObject root = new JSONObject().put("format", FORMAT).put("version", VERSION)
                     .put("createdAt", System.currentTimeMillis());
             JSONArray nodes = new JSONArray();
-            for (ProxyProfile profile : ProxyProfileStore.load(context)) nodes.put(profile.rawConfig);
+            for (ProxyProfile profile : ProxyProfileStore.readProfiles(context)) nodes.put(profile.rawConfig);
             root.put("nodes", nodes);
             ProxyProfile selected = ProxyProfileStore.selected(context);
             root.put("selected", selected == null ? "" : selected.id());
@@ -42,6 +42,7 @@ public final class TransferBundle {
             root.put("policy", new JSONObject()
                     .put("ssids", new JSONArray(policy.directSsids))
                     .put("privateDns", policy.privateDns)
+                    .put("adScope", policy.adScope.name())
                     .put("blocked", new JSONArray(policy.blockedDomains)));
 
             JSONArray sets = new JSONArray();
@@ -51,7 +52,7 @@ public final class TransferBundle {
             }
             root.put("ruleSets", sets);
             JSONArray subs = new JSONArray();
-            for (SubscriptionStore.Subscription sub : SubscriptionStore.list(context)) {
+            for (SubscriptionStore.Subscription sub : SubscriptionStore.readSubscriptions(context)) {
                 subs.put(new JSONObject().put("id", sub.id).put("name", sub.name).put("url", sub.url)
                         .put("updatedAt", sub.updatedAt).put("nodes", new JSONArray(sub.nodeIds)));
             }
@@ -107,7 +108,7 @@ public final class TransferBundle {
      * domains that are not here yet and keeps local mode, FINAL and DNS.
      */
     public static void apply(Context context, JSONObject root, boolean replace) throws Exception {
-        List<ProxyProfile> nodes = replace ? new ArrayList<>() : new ArrayList<>(ProxyProfileStore.load(context));
+        List<ProxyProfile> nodes = replace ? new ArrayList<>() : new ArrayList<>(ProxyProfileStore.readProfiles(context));
         LinkedHashSet<String> ids = new LinkedHashSet<>();
         for (ProxyProfile p : nodes) ids.add(p.id());
         JSONArray rawNodes = root.getJSONArray("nodes");
@@ -116,31 +117,30 @@ public final class TransferBundle {
                 ProxyProfile profile = ProxyProfileParser.parse(rawNodes.getString(i));
                 if (ids.add(profile.id())) nodes.add(profile);
             } catch (IllegalArgumentException ignored) {
-                // Skip a node this version cannot read rather than abort the whole import.
+                if (replace) throw new IllegalArgumentException("設定包含無法讀取的節點，已取消取代");
             }
         }
-        ProxyProfileStore.replace(context, nodes);
-        String selected = root.optString("selected");
-        if (replace) {
-            for (int i = 0; i < nodes.size(); i++) if (nodes.get(i).id().equals(selected)) ProxyProfileStore.setSelectedIndex(context, i);
-        }
-
-        if (replace) RuleSetStore.deleteAll(context);
-        JSONArray sets = root.optJSONArray("ruleSets");
-        LinkedHashSet<String> existingSets = new LinkedHashSet<>();
-        for (RuleSet set : RuleSetStore.list(context)) existingSets.add(set.id);
+        JSONArray sets = root.has("ruleSets") ? root.getJSONArray("ruleSets") : null;
+        List<RuleSet> oldSets = RuleSetStore.list(context);
+        LinkedHashSet<String> retained = new LinkedHashSet<>();
+        if (!replace) for (RuleSet set : oldSets) retained.add(set.id);
+        List<RuleSet> importedSets = new ArrayList<>();
+        List<String> entries = new ArrayList<>();
         if (sets != null) {
             for (int i = 0; i < sets.length(); i++) {
                 JSONObject o = sets.getJSONObject(i);
-                if (existingSets.contains(o.getString("id"))) continue;
-                RuleSetStore.restore(context, new RuleSet(o.getString("id"), o.optString("name"),
-                        o.optString("url"), 0, o.optLong("updatedAt"), ""), o.optString("entries"));
+                String id = RuleSet.requireId(o.getString("id"));
+                if (!retained.add(id)) continue;
+                importedSets.add(new RuleSet(id, o.optString("name"), o.optString("url"),
+                        0, o.optLong("updatedAt"), ""));
+                entries.add(o.optString("entries"));
             }
         }
 
-        JSONArray subsJson = root.optJSONArray("subscriptions");
+        JSONArray subsJson = root.has("subscriptions") ? root.getJSONArray("subscriptions") : null;
+        List<SubscriptionStore.Subscription> subs = SubscriptionStore.readSubscriptions(context);
+        if (replace) subs.clear();
         if (subsJson != null) {
-            List<SubscriptionStore.Subscription> subs = replace ? new ArrayList<>() : SubscriptionStore.list(context);
             LinkedHashSet<String> known = new LinkedHashSet<>();
             for (SubscriptionStore.Subscription sub : subs) known.add(sub.id);
             for (int i = 0; i < subsJson.length(); i++) {
@@ -152,9 +152,6 @@ public final class TransferBundle {
                 subs.add(new SubscriptionStore.Subscription(o.getString("id"), o.optString("name"),
                         o.optString("url"), o.optLong("updatedAt"), "", owned));
             }
-            SubscriptionStore.saveAll(context, subs);
-        } else if (replace) {
-            SubscriptionStore.saveAll(context, new ArrayList<>());
         }
 
         JSONObject routingJson = root.getJSONObject("routing");
@@ -168,7 +165,7 @@ public final class TransferBundle {
                 RouteRule rule = RouteRule.deserialize(rawRules.getString(i));
                 if (seen.add(rule.serialize())) rules.add(rule);
             } catch (IllegalArgumentException ignored) {
-                // Unknown rule type from a newer version.
+                if (replace) throw new IllegalArgumentException("設定包含無法讀取的規則，已取消取代");
             }
         }
         Routing routing;
@@ -181,7 +178,6 @@ public final class TransferBundle {
         } else {
             routing = current.withRules(rules);
         }
-        RoutingStore.save(context, routing);
 
         JSONObject policyJson = root.getJSONObject("policy");
         Policy policy = PolicyStore.load(context);
@@ -192,8 +188,20 @@ public final class TransferBundle {
         JSONArray rawBlocked = policyJson.optJSONArray("blocked");
         if (rawBlocked != null) for (int i = 0; i < rawBlocked.length(); i++) blocked.add(rawBlocked.getString(i));
         String dns = replace || policy.privateDns.isEmpty() ? policyJson.optString("privateDns") : policy.privateDns;
+        // All input sections have been read and validated before touching existing settings.
+        ProxyProfileStore.replace(context, nodes);
+        String selected = root.optString("selected");
+        if (replace) {
+            for (int i = 0; i < nodes.size(); i++) if (nodes.get(i).id().equals(selected)) ProxyProfileStore.setSelectedIndex(context, i);
+        }
+
+        for (int i = 0; i < importedSets.size(); i++) RuleSetStore.restore(context, importedSets.get(i), entries.get(i));
+        if (replace) for (RuleSet old : oldSets) if (!retained.contains(old.id)) RuleSetStore.delete(context, old.id);
+        if (replace || subsJson != null) SubscriptionStore.saveAll(context, subs);
+        RoutingStore.save(context, routing);
         PolicyStore.save(context, new Policy(Policy.Mode.PROXY_BLACKLIST, ssids, new LinkedHashSet<>(),
-                new LinkedHashSet<>(), blocked, dns));
+                new LinkedHashSet<>(), blocked, dns,
+                replace ? Policy.AdScope.parse(policyJson.optString("adScope")) : policy.adScope));
 
         if (replace) {
             JSONObject ui = root.optJSONObject("ui");

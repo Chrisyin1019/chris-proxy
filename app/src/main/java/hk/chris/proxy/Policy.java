@@ -25,6 +25,18 @@ public final class Policy {
     public final Set<String> proxyDomains;
     public final Set<String> blockedDomains;
     public final String privateDns;
+    public enum AdScope {
+        STANDARD("廣告清單優先"), PROXY_ONLY("只過濾代理，直連略過"), OFF("暫停廣告過濾");
+
+        public final String label;
+        AdScope(String label) { this.label = label; }
+
+        static AdScope parse(String name) {
+            for (AdScope value : values()) if (value.name().equals(name)) return value;
+            return STANDARD;
+        }
+    }
+    public final AdScope adScope;
 
     public Policy(Mode mode,
                   Set<String> directSsids,
@@ -40,6 +52,12 @@ public final class Policy {
                   Set<String> proxyDomains,
                   Set<String> blockedDomains,
                   String privateDns) {
+        this(mode, directSsids, directDomains, proxyDomains, blockedDomains, privateDns, AdScope.STANDARD);
+    }
+
+    public Policy(Mode mode, Set<String> directSsids, Set<String> directDomains,
+                  Set<String> proxyDomains, Set<String> blockedDomains, String privateDns, AdScope adScope) {
+        this.adScope = adScope;
         this.mode = mode == null ? Mode.PROXY_BLACKLIST : mode;
         this.directSsids = immutableNormalized(directSsids, false);
         this.directDomains = immutableNormalized(directDomains, true);

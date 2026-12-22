@@ -7,5 +7,3 @@
 - 公開分支：`main`
 - Application ID：`hk.chris.proxy`（debug：`hk.chris.proxy.debug`）
 - 簽章金鑰：只留在本機，不進 Git
-
-ERP Bridge（`hk.chris.proxy.erphook`）與其部署資料屬於另一個私有工作流程，不在本 repo 的公開分支內。

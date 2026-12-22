@@ -34,15 +34,12 @@ JAVA_HOME=$JAVA_HOME \
 - versionCode：`15`
 - versionName：`1.4.0-mvp`
 - ABI：`arm64-v8a`
-- SHA-256：`b236047dc68a7c9a8be0250a35344eca1e3f2ccfaba7c6dd9edec2d69fe87687`
 - 簽章：APK Signature Scheme v2 驗證通過
-- 簽章憑證 SHA-256：`0fc9f8999de850d04d5b4bab0258f905f7be61aae7778a77a0a7c6dfb79beae9`
 
 DEX 檢查確認 release APK 包含 `ProxyRuleAdapter`、`FcitxVocabularyAdapter` 與詞庫持久化類別。
 
 ## Android 17 實機驗收
 
-- 裝置：Pixel 9 Pro（`caiman`），Android 17／SDK 37，build `CP3A.261005.005`（`2026102100`）。
 - 以同一簽章從已安裝的 1.2.0（versionCode 13）覆蓋安裝至 1.4.0-mvp（versionCode 15）成功。
 - App 原始 `firstInstallTime` 與既有節點 `<HY2 節點>` 均保留，沒有清除使用者資料。
 - 冷啟動成功（549 ms），Activity 位於 resumed 狀態；啟動後 logcat 沒有 `FATAL EXCEPTION`。

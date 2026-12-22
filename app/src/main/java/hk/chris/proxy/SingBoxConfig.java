@@ -33,8 +33,15 @@ final class SingBoxConfig {
 
     static String build(List<ProxyProfile> profiles, ProxyProfile selected, Policy policy, Routing routing,
                         Map<String, RuleListParser.Parsed> ruleSets) {
+        return build(profiles, selected, policy, routing, ruleSets, java.util.Collections.emptyMap());
+    }
+
+    static String build(List<ProxyProfile> profiles, ProxyProfile selected, Policy policy, Routing routing,
+                        Map<String, RuleListParser.Parsed> ruleSets, Map<String, AppRoute> appRoutes) {
+        AppMatchers apps = new AppMatchers(appRoutes);
         if (profiles.isEmpty() || selected == null) throw new IllegalArgumentException("沒有可用節點");
         try {
+            WarpConfig.validateLinks(profiles);
             JSONObject root = new JSONObject();
             root.put("log", new JSONObject().put("level", "info").put("timestamp", true));
             root.put("inbounds", new JSONArray().put(new JSONObject()
@@ -65,8 +72,8 @@ final class SingBoxConfig {
             root.put("outbounds", outbounds);
             if (endpoints.length() > 0) root.put("endpoints", endpoints);
 
-            root.put("route", route(policy, routing, nodeIds, ruleSets));
-            root.put("dns", splitDns(policy, routing, nodeIds, ruleSets));
+            root.put("route", route(policy, routing, nodeIds, ruleSets, apps));
+            root.put("dns", splitDns(policy, routing, nodeIds, ruleSets, apps));
             return root.toString();
         } catch (JSONException e) {
             throw new IllegalStateException("無法產生 sing-box 設定", e);
@@ -80,6 +87,7 @@ final class SingBoxConfig {
     static String buildTestConfig(List<ProxyProfile> profiles) {
         if (profiles.isEmpty()) throw new IllegalArgumentException("沒有可用節點");
         try {
+            WarpConfig.validateLinks(profiles);
             JSONObject root = new JSONObject();
             // debug: the URL-test failure reason ("unavailable: …") is a debug line. Not written to disk.
             root.put("log", new JSONObject().put("level", "debug"));
@@ -113,11 +121,13 @@ final class SingBoxConfig {
     }
 
     private static JSONObject route(Policy policy, Routing routing, Set<String> nodeIds,
-                                    Map<String, RuleListParser.Parsed> ruleSets) throws JSONException {
+                                    Map<String, RuleListParser.Parsed> ruleSets, AppMatchers apps) throws JSONException {
         JSONArray rules = new JSONArray();
+        apps.rejectBlocked(rules);
         // Sniff first so domain rules also match connections made to raw IPs.
         rules.put(new JSONObject().put("action", "sniff"));
         rules.put(new JSONObject().put("protocol", "dns").put("action", "hijack-dns"));
+        apps.restrictFamilies(rules, false);
         // LAN, router admin pages and printers never leave through a proxy.
         rules.put(new JSONObject().put("ip_is_private", true).put("action", "route").put("outbound", DIRECT));
         // Wi-Fi exceptions: on these networks everything goes direct, in every mode.
@@ -128,28 +138,61 @@ final class SingBoxConfig {
         }
 
         String finalOutbound;
+        boolean filterProxyRules = routing.mode == Routing.Mode.RULE
+                && policy.adScope == Policy.AdScope.PROXY_ONLY && !policy.blockedDomains.isEmpty();
+        JSONObject routeConfig = new JSONObject();
+        if (filterProxyRules) {
+            JSONObject adSet = new JSONObject().put("type", "inline").put("tag", "ad-domains")
+                    .put("rules", new JSONArray().put(new JSONObject()
+                            .put("domain_suffix", new JSONArray(policy.blockedDomains))));
+            routeConfig.put("rule_set", new JSONArray().put(adSet));
+        }
+        if (routing.mode != Routing.Mode.DIRECT && policy.adScope == Policy.AdScope.STANDARD) {
+            addBlocklist(rules, policy);
+        }
+        if (apps.direct.length() > 0) {
+            rules.put(AppMatchers.match(apps.direct).put("action", "route").put("outbound", DIRECT));
+        }
+        if (routing.mode == Routing.Mode.RULE && apps.proxy.length() > 0) {
+            if (filterProxyRules) {
+                rules.put(AppMatchers.match(apps.proxy).put("rule_set", "ad-domains").put("action", "reject"));
+            }
+            rules.put(AppMatchers.match(apps.proxy).put("action", "route").put("outbound", PROXY));
+        }
         switch (routing.mode) {
             case DIRECT:
                 finalOutbound = DIRECT;
                 break;
             case GLOBAL:
-                addBlocklist(rules, policy);
+                if (policy.adScope == Policy.AdScope.PROXY_ONLY) addBlocklist(rules, policy);
                 finalOutbound = PROXY;
                 break;
             default:
-                addBlocklist(rules, policy);
                 for (RouteRule rule : ProxyRuleAdapter.enabledRules(routing)) {
                     JSONObject json = rule(rule, nodeIds, ruleSets);
-                    if (json != null) rules.put(json);
+                    if (json == null) continue;
+                    if (filterProxyRules && json.has("outbound") && !DIRECT.equals(json.getString("outbound"))) {
+                        JSONObject matcher = new JSONObject(json.toString());
+                        matcher.remove("action");
+                        matcher.remove("outbound");
+                        rules.put(new JSONObject().put("type", "logical").put("mode", "and")
+                                .put("rules", new JSONArray().put(matcher)
+                                        .put(new JSONObject().put("rule_set", "ad-domains")))
+                                .put("action", "reject"));
+                    }
+                    rules.put(json);
                 }
                 finalOutbound = outboundFor(routing.finalTarget, nodeIds);
+                if (filterProxyRules && finalOutbound != null && !DIRECT.equals(finalOutbound)) {
+                    rules.put(new JSONObject().put("rule_set", "ad-domains").put("action", "reject"));
+                }
                 if (finalOutbound == null) {
                     // FINAL = BLOCK: everything unmatched is rejected.
                     rules.put(new JSONObject().put("action", "reject"));
                     finalOutbound = DIRECT;
                 }
         }
-        return new JSONObject()
+        return routeConfig
                 .put("auto_detect_interface", true)
                 .put("default_domain_resolver", "local")
                 .put("rules", rules)
@@ -157,7 +200,7 @@ final class SingBoxConfig {
     }
 
     private static void addBlocklist(JSONArray rules, Policy policy) throws JSONException {
-        if (policy.blockedDomains.isEmpty()) return;
+        if (policy.adScope == Policy.AdScope.OFF || policy.blockedDomains.isEmpty()) return;
         // One rule with an array: sing-box builds a suffix trie, thousands of
         // single-domain rules would be evaluated linearly.
         rules.put(new JSONObject()
@@ -225,17 +268,33 @@ final class SingBoxConfig {
      */
     static JSONObject splitDns(Policy policy, Routing routing, Set<String> nodeIds,
                                Map<String, RuleListParser.Parsed> ruleSets) throws JSONException {
+        return splitDns(policy, routing, nodeIds, ruleSets, new AppMatchers(java.util.Collections.emptyMap()));
+    }
+
+    private static JSONObject splitDns(Policy policy, Routing routing, Set<String> nodeIds,
+                                       Map<String, RuleListParser.Parsed> ruleSets, AppMatchers apps) throws JSONException {
         JSONObject dns = dns(policy.privateDns);
         String directServer = dns.getString("final");
-        if (routing.mode == Routing.Mode.DIRECT) return dns;
+        JSONArray rules = new JSONArray();
+        apps.rejectBlocked(rules);
+        apps.restrictFamilies(rules, true);
+        if (routing.mode == Routing.Mode.DIRECT) {
+            if (rules.length() > 0) dns.put("rules", rules);
+            return dns;
+        }
         JSONArray servers = dns.getJSONArray("servers");
         LinkedHashSet<String> remotes = new LinkedHashSet<>();
-        JSONArray rules = new JSONArray();
         if (!policy.directSsids.isEmpty()) {
             rules.put(new JSONObject().put("wifi_ssid", new JSONArray(policy.directSsids))
                     .put("action", "route").put("server", directServer));
         }
+        if (apps.direct.length() > 0) {
+            rules.put(AppMatchers.match(apps.direct).put("action", "route").put("server", directServer));
+        }
         if (routing.mode == Routing.Mode.RULE) {
+            if (apps.proxy.length() > 0) {
+                rules.put(AppMatchers.match(apps.proxy).put("action", "route").put("server", remoteFor(PROXY, remotes)));
+            }
             for (RouteRule rule : ProxyRuleAdapter.enabledRules(routing)) {
                 if (RouteRule.TARGET_BLOCK.equals(rule.target)) continue;
                 JSONObject matcher = rule(rule, nodeIds, ruleSets);
@@ -298,7 +357,7 @@ final class SingBoxConfig {
         return new JSONObject().put("servers", new JSONArray().put(local).put(server)).put("final", "private");
     }
 
-    private static JSONObject outbound(ProxyProfile profile, String tag) {
+    static JSONObject outbound(ProxyProfile profile, String tag) {
         try {
             switch (profile.type) {
                 case VLESS: return vless(profile.rawConfig, tag);
@@ -307,9 +366,21 @@ final class SingBoxConfig {
                 case WIREGUARD: return wireguard(profile.rawConfig, tag);
                 default: throw new IllegalArgumentException("未支援的代理類型");
             }
+        } catch (UnsupportedCertificatePin e) {
+            throw e;
         } catch (Exception e) {
             // The message names the node label only, never its secret content.
             throw new IllegalArgumentException("節點「" + profile.label + "」內容無法轉成 sing-box 設定", e);
+        }
+    }
+
+    static boolean skipsCertificateVerification(ProxyProfile profile) {
+        if (profile.type != ProxyProfile.Type.VLESS && profile.type != ProxyProfile.Type.HY2) return false;
+        try {
+            JSONObject tls = outbound(profile, "preview").optJSONObject("tls");
+            return tls != null && tls.optBoolean("insecure");
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 
@@ -400,12 +471,17 @@ final class SingBoxConfig {
         if (q >= 0) { queryPart = rest.substring(q + 1); rest = rest.substring(0, q); }
         if (rest.endsWith("/")) rest = rest.substring(0, rest.length() - 1);
         int at = rest.lastIndexOf('@');
-        String password = at >= 0 ? URLDecoder.decode(rest.substring(0, at), StandardCharsets.UTF_8.name()) : "";
+        // Userinfo uses URI escaping. Only form fields interpret a literal '+' as a space.
+        String auth = at >= 0 ? rest.substring(0, at) : "";
+        String password = URLDecoder.decode(auth.replace("+", "%2B"), StandardCharsets.UTF_8.name());
         String hostPort = at >= 0 ? rest.substring(at + 1) : rest;
         String host;
         String ports;
         if (hostPort.startsWith("[")) {
             int close = hostPort.indexOf(']');
+            if (close < 0 || (close + 1 < hostPort.length() && hostPort.charAt(close + 1) != ':')) {
+                throw new IllegalArgumentException("HY2 IPv6 位址格式錯誤");
+            }
             host = hostPort.substring(1, close);
             ports = hostPort.length() > close + 1 ? hostPort.substring(close + 2) : "443";
         } else {
@@ -417,28 +493,21 @@ final class SingBoxConfig {
         Map<String, String> query = query(queryPart);
 
         JSONObject out = new JSONObject().put("type", "hysteria2").put("tag", tag).put("server", host).put("password", password);
-        // "443" or "443,20000-30000" (port hopping); mport= is the v2rayN spelling.
-        String hop = query.getOrDefault("mport", "");
-        String[] list = ports.split(",");
-        int main = -1;
-        JSONArray hopPorts = new JSONArray();
-        for (String item : list) {
-            String p = item.trim();
-            if (p.isEmpty()) continue;
-            if (p.contains("-")) hopPorts.put(p.replace('-', ':'));
-            else if (main < 0) main = Integer.parseInt(p);
-            else hopPorts.put(p + ":" + p);
+        String hop = query.getOrDefault("mport", "").trim();
+        boolean inlineHopping = ports.contains(",") || ports.contains("-");
+        if (!inlineHopping) {
+            int port = hysteriaPort(ports.trim());
+            if (hop.isEmpty()) out.put("server_port", port);
         }
-        for (String item : hop.split(",")) {
-            String p = item.trim();
-            if (!p.isEmpty()) hopPorts.put(p.contains("-") ? p.replace('-', ':') : p + ":" + p);
+        if (inlineHopping || !hop.isEmpty()) {
+            // The core ignores server_port when hopping. Include every inline endpoint.
+            Set<String> ranges = new LinkedHashSet<>();
+            if (inlineHopping) addHysteriaPorts(ranges, ports);
+            if (!hop.isEmpty()) addHysteriaPorts(ranges, hop);
+            out.put("server_ports", new JSONArray(ranges));
+            String interval = query.get("hop-interval");
+            if (interval != null) out.put("hop_interval", interval.matches("\\d+") ? interval + "s" : interval);
         }
-        if (main > 0) out.put("server_port", main);
-        if (hopPorts.length() > 0) {
-            out.put("server_ports", hopPorts);
-            if (query.containsKey("hop-interval")) out.put("hop_interval", query.get("hop-interval") + (query.get("hop-interval").matches("\\d+") ? "s" : ""));
-        }
-        if (main <= 0 && hopPorts.length() == 0) throw new IllegalArgumentException("節點缺少埠號");
 
         String obfs = query.get("obfs");
         if (obfs != null && !obfs.isEmpty() && !"none".equalsIgnoreCase(obfs)) {
@@ -453,13 +522,45 @@ final class SingBoxConfig {
         if (truthy(query.get("insecure")) || truthy(query.get("allowInsecure")) || truthy(query.get("skip-cert-verify"))) {
             tls.put("insecure", true);
         }
+        String authority = query.get("ca");
+        if (authority != null && !authority.isEmpty()) {
+            if (authority.length() > 32768) throw new IllegalArgumentException("節點憑證過大");
+            byte[] pem = Base64.getDecoder().decode(authority);
+            if (java.security.cert.CertificateFactory.getInstance("X.509")
+                    .generateCertificates(new java.io.ByteArrayInputStream(pem)).isEmpty())
+                throw new IllegalArgumentException("節點憑證無效");
+            tls.put("certificate", new String(pem, StandardCharsets.UTF_8));
+            tls.put("insecure", false);
+        }
         if (query.containsKey("alpn")) tls.put("alpn", csv(query.get("alpn")));
         String pin = query.getOrDefault("pinSHA256", query.get("pinsha256"));
-        if (pin != null && !pin.isEmpty()) {
-            tls.put("certificate_public_key_sha256", new JSONArray().put(pin.replace(":", "").toLowerCase(Locale.ROOT)));
-        }
+        if (pin != null && !pin.isEmpty()) throw new UnsupportedCertificatePin();
         out.put("tls", tls);
         return out;
+    }
+
+    // HY2 pins the whole certificate. This libbox only supports public-key pins.
+    private static final class UnsupportedCertificatePin extends IllegalArgumentException {
+        UnsupportedCertificatePin() {
+            super("目前核心無法驗證 HY2 pinSHA256 的整張憑證指紋");
+        }
+    }
+
+    private static int hysteriaPort(String value) {
+        if (!value.matches("[0-9]{1,5}")) throw new IllegalArgumentException("HY2 埠號格式錯誤");
+        int port = Integer.parseInt(value);
+        if (port < 1 || port > 65535) throw new IllegalArgumentException("HY2 埠號超出範圍");
+        return port;
+    }
+
+    private static void addHysteriaPorts(Set<String> ranges, String list) {
+        for (String item : list.split(",", -1)) {
+            String[] bounds = item.trim().split("-", 2);
+            int first = hysteriaPort(bounds[0]);
+            int last = bounds.length == 1 ? first : hysteriaPort(bounds[1]);
+            if (first > last) throw new IllegalArgumentException("HY2 跳埠範圍顛倒");
+            ranges.add(first + ":" + last);
+        }
     }
 
     private static boolean truthy(String value) {
@@ -486,17 +587,8 @@ final class SingBoxConfig {
     }
 
     private static JSONObject wireguard(String raw, String tag) throws JSONException {
-        Map<String, String> values = new LinkedHashMap<>();
-        String section = "";
-        for (String line : raw.split("\\R")) {
-            String item = line.trim();
-            if (item.startsWith("[") && item.endsWith("]")) {
-                section = item.substring(1, item.length() - 1).toLowerCase(Locale.ROOT);
-            } else if (item.contains("=")) {
-                String[] parts = item.split("=", 2);
-                values.put(section + "." + parts[0].trim().toLowerCase(Locale.ROOT), parts[1].trim());
-            }
-        }
+        String via = WarpConfig.via(raw);
+        Map<String, String> values = WarpConfig.read(raw, via != null);
         String endpoint = values.get("peer.endpoint");
         String publicKey = values.get("peer.publickey");
         String privateKey = values.get("interface.privatekey");
@@ -518,6 +610,8 @@ final class SingBoxConfig {
                 .put("port", Integer.parseInt(port))
                 .put("public_key", publicKey)
                 .put("allowed_ips", csv(values.getOrDefault("peer.allowedips", "0.0.0.0/0, ::/0")));
+        String reserved = values.getOrDefault("peer.reserved", values.get("interface.reserved"));
+        if (reserved != null && !reserved.isEmpty()) peer.put("reserved", WarpConfig.reserved(reserved));
         String preSharedKey = values.get("peer.presharedkey");
         if (preSharedKey != null && !preSharedKey.isEmpty()) peer.put("pre_shared_key", preSharedKey);
         String keepalive = values.get("peer.persistentkeepalive");
@@ -528,6 +622,7 @@ final class SingBoxConfig {
                 .put("address", csv(address))
                 .put("private_key", privateKey)
                 .put("peers", new JSONArray().put(peer));
+        if (via != null && !WarpConfig.DIRECT.equals(via)) out.put("detour", nodeTag(via));
         String mtu = values.get("interface.mtu");
         if (mtu != null && !mtu.isEmpty()) out.put("mtu", Integer.parseInt(mtu));
         return out;

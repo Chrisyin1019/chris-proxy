@@ -60,8 +60,8 @@ public final class MainActivityVocabularyUiTest {
     }
 
     private static void openVocabulary() {
-        onView(withContentDescription("開啟選單")).perform(click());
-        onView(withContentDescription(startsWith("個人詞庫（"))).perform(click());
+        onView(withContentDescription("分流")).perform(click());
+        onView(withContentDescription(startsWith("個人詞庫，"))).perform(androidx.test.espresso.action.ViewActions.scrollTo(), click());
         onView(withText("個人詞庫")).check(matches(isDisplayed()));
     }
 

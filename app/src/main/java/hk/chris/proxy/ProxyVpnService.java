@@ -6,11 +6,18 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.os.ParcelFileDescriptor;
 import android.net.VpnService;
 import android.os.Build;
-import android.os.IBinder;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 
+import java.io.IOException;
+import java.util.Map;
+import java.util.concurrent.Future;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -19,12 +26,30 @@ import io.nekohasekai.libbox.Libbox;
 import io.nekohasekai.libbox.OverrideOptions;
 
 public final class ProxyVpnService extends VpnService {
+    static final String ACTION_START = "hk.chris.proxy.action.START";
+    private static final String ACTION_RESUME = "hk.chris.proxy.action.RESUME";
+    static final String ACTION_CHECK = "hk.chris.proxy.action.CHECK";
     static final String ACTION_RELOAD = "hk.chris.proxy.action.RELOAD";
     static final String ACTION_STOP = "hk.chris.proxy.action.STOP";
     private static final int NOTIFICATION_ID = 401;
     private static final String CHANNEL_ID = "chris_proxy";
 
-    enum State { STOPPED, STARTING, RUNNING, FAILED }
+    private static final long CORE_TIMEOUT_MS = 25_000;
+    private static final long CHECK_TIMEOUT_MS = 12_000;
+    private static final String RECOVERY_PREFS = "vpn_recovery";
+    private static final String WANTED = "wanted";
+    private static final String ATTEMPTS = "attempts";
+    private static final String LAST_ATTEMPT = "last_attempt";
+
+    enum State {
+        STOPPED("未連線"), STARTING("連線中…"), VERIFYING("正在驗證連線"), RUNNING("已連線"),
+        WAITING("等待網路"), DEGRADED("連線異常"), RESTRICTED("規則已生效"),
+        RECONNECTING("正在恢復連線"), STALLED("核心無回應"), STOPPING("正在中斷…"), FAILED("連線失敗");
+
+        final String label;
+        State(String label) { this.label = label; }
+        boolean live() { return this != STOPPED && this != FAILED && this != STOPPING; }
+    }
 
     private static volatile State state = State.STOPPED;
     private static volatile String lastError = "";
@@ -32,48 +57,119 @@ public final class ProxyVpnService extends VpnService {
     static State state() { return state; }
     static String lastError() { return lastError; }
 
-    // Loopback-only SOCKS inbound used by EgressProbe; fresh port and credentials per start.
-    static final String PROBE_TAG = "probe-in";
+    static final String PROBE_TAG = ProbePlan.TAG;
     static final String PROBE_TYPE = "socks";
-    private static volatile int probePort;
-    private static volatile String probeUser = "";
-    private static volatile String probePassword = "";
+    private static volatile ProbePlan applied;
+    private static volatile boolean wifiBypass;
+    private static volatile long verifiedAt;
+    private static final long STALE_MS = 90_000;
+    static ProbePlan probePlan() { return applied; }
+    static boolean wifiBypass() { return wifiBypass; }
+    static long verifiedAt() { return verifiedAt; }
+    static boolean stale(long now) { return state == State.RUNNING && now - verifiedAt >= STALE_MS; }
+    static String direction() {
+        ProbePlan plan = applied;
+        if (plan == null) return "";
+        if (wifiBypass) return "Wi-Fi 例外直連";
+        if (plan.target == null) return "預設禁止連線";
+        if (SingBoxConfig.DIRECT.equals(plan.target)) return "本地直連";
+        return SingBoxConfig.PROXY.equals(plan.target) ? "目前代理節點" : "指定代理節點";
+    }
 
-    static int probePort() { return state == State.RUNNING ? probePort : 0; }
-    static String probeUser() { return probeUser; }
-    static String probePassword() { return probePassword; }
+    static void recheckIfStale(Context context) {
+        if (stale(SystemClock.elapsedRealtime())) {
+            context.startService(new Intent(context, ProxyVpnService.class).setAction(ACTION_CHECK));
+        }
+    }
 
-    /** Asks a running service to rebuild its config after rules/nodes change. */
+    /** Resume from the foreground if Android has deferred restarting the sticky service. */
+    static void resumeIfRequested(Context context) {
+        if (state != State.STOPPED || VpnService.prepare(context) != null
+                || !context.getSharedPreferences(RECOVERY_PREFS, MODE_PRIVATE).getBoolean(WANTED, false)) return;
+        try {
+            context.startForegroundService(new Intent(context, ProxyVpnService.class).setAction(ACTION_RESUME));
+        } catch (IllegalStateException | SecurityException error) {
+            AppLogger.log(context, "WARN", "Android 延後 VPN 自動恢復：" + error.getClass().getSimpleName());
+        }
+    }
+
+    /** Stops the requested connection, including a pending automatic retry. */
     static void stop(Context context) {
         if (state == State.STOPPED) return;
         context.startService(new Intent(context, ProxyVpnService.class).setAction(ACTION_STOP));
     }
 
     static void reloadIfRunning(Context context) {
-        if (state != State.RUNNING) return;
+        if (!state.live()) return;
         context.startService(new Intent(context, ProxyVpnService.class).setAction(ACTION_RELOAD));
     }
 
-    private final ExecutorService engineExecutor = Executors.newSingleThreadExecutor();
-    private LibboxPlatform platform;
+    private static final ExecutorService ENGINE = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable healthCheck = this::checkHealth;
+    private Runnable pendingRetry;
+    private volatile long generation;
+    private final TunLease<ParcelFileDescriptor> lease = new TunLease<>();
+    private final LinkHealth link = new LinkHealth();
+    private final ExecutorService checks = Executors.newSingleThreadExecutor();
+    private SocksProbe runningProbe;
+    private Future<?> pendingCheck;
+    private Runnable deadline;
+    private boolean engineReady;
+    private boolean stalled;
+    private final android.content.BroadcastReceiver wakeReceiver = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (wanted && engineReady && !routes.busy() && runningProbe == null
+                    && (stale(SystemClock.elapsedRealtime()) || state == State.WAITING || state == State.DEGRADED)) {
+                publish(State.VERIFYING, "");
+                scheduleProbe(0);
+            }
+        }
+    };
+    private final Runnable networkRefresh = this::resetOnChange;
+    private static final long COALESCE_MS = 600;
+
+    void keepTunnel(ParcelFileDescriptor established) { lease.replace(established); }
+
+    private boolean wanted;
+    static final RouteRefresh routes = new RouteRefresh();
+    private void publish(State next, String reason) {
+        boolean changed = state != next || !lastError.equals(reason);
+        lastError = reason;
+        state = next;
+        if (!changed || !wanted) return;
+        try {
+            getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification());
+        } catch (RuntimeException ignored) {
+            AppLogger.log(this, "WARN", "未能更新 VPN 通知");
+        }
+        AppLogger.log(this, reason.isEmpty() ? "INFO" : "WARN",
+                next.label + (reason.isEmpty() ? "" : " · " + reason));
+    }
+
+    private int latestStartId;
+
+    // Native resources and their port are owned by the engine executor.
+    private volatile LibboxPlatform platform;
     private CommandServer commandServer;
 
     @Override
     public void onCreate() {
         super.onCreate();
         createChannel();
+        androidx.core.content.ContextCompat.registerReceiver(this, wakeReceiver,
+                new android.content.IntentFilter(Intent.ACTION_SCREEN_ON),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
     }
 
-    private boolean engineStarted;
-
-    private void startIfNeeded() {
+    private void enterForeground() {
         Notification notification = notification();
         if (Build.VERSION.SDK_INT >= 29 && wantsLocationType()) {
             try {
                 int types = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
                         | (Build.VERSION.SDK_INT >= 34 ? android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE : 0);
                 startForeground(NOTIFICATION_ID, notification, types);
-                if (!engineStarted) AppLogger.log(this, "INFO", "前景服務含位置類型：背景也能判斷 Wi-Fi 例外");
+                if (!wanted) AppLogger.log(this, "INFO", "前景服務含位置類型：背景也能判斷 Wi-Fi 例外");
             } catch (SecurityException | IllegalStateException e) {
                 // Started from the background or permission revoked: run without SSID access.
                 AppLogger.log(this, "WARN", "無法以位置類型啟動前景服務，背景時 Wi-Fi 例外可能失效");
@@ -82,11 +178,6 @@ public final class ProxyVpnService extends VpnService {
         } else {
             startPlainForeground(notification);
         }
-        if (engineStarted) return;
-        engineStarted = true;
-        state = State.STARTING;
-        lastError = "";
-        engineExecutor.execute(this::startEngine);
     }
 
     private void startPlainForeground(Notification notification) {
@@ -105,56 +196,336 @@ public final class ProxyVpnService extends VpnService {
                 == android.content.pm.PackageManager.PERMISSION_GRANTED;
     }
 
-    /**
-     * The system keeps an established VPN service bound, so stopService()
-     * alone never tears it down. Close the core and the TUN first, then stop.
-     */
-    private void shutdown() {
-        probePort = 0;
-        if (state != State.FAILED) state = State.STOPPED;
-        engineExecutor.execute(this::closeEngine);
-        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE); else stopForeground(true);
-        stopSelf();
+    private android.content.SharedPreferences recoveryPrefs() {
+        return getSharedPreferences(RECOVERY_PREFS, MODE_PRIVATE);
+    }
+
+    private void cancelPendingWork() {
+        main.removeCallbacks(healthCheck);
+        if (pendingRetry != null) main.removeCallbacks(pendingRetry);
+        pendingRetry = null;
+        engineReady = false;
+        main.removeCallbacks(networkRefresh);
+        cancelProbe();
+        link.invalidate();
+        applied = null;
+        verifiedAt = 0;
+        wifiBypass = false;
+        routes.reset();
+    }
+
+    private void stopConnection(String failure) {
+        wanted = false;
+        recoveryPrefs().edit().putBoolean(WANTED, false).commit();
+        cancelPendingWork();
+        long token = ++generation;
+        if (failure != null) lastError = failure;
+        state = State.STOPPING;
+        if (stalled) {
+            // Explicit stop or system revocation: the blocked JNI thread cannot drain.
+            android.os.Process.killProcess(android.os.Process.myPid());
+            return;
+        }
+        submit(() -> {
+            closeEngine();
+            lease.close();
+            main.post(() -> {
+                if (generation != token) return;
+                state = failure == null ? State.STOPPED : State.FAILED;
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelfResult(latestStartId);
+            });
+        });
     }
 
     private void closeEngine() {
-        CommandServer server = commandServer;
-        commandServer = null;
-        try { if (server != null) server.closeService(); } catch (Exception ignored) {}
-        try { if (server != null) server.close(); } catch (Exception ignored) {}
-        if (platform != null) platform.closeTun();
+        LibboxPlatform previousPlatform = platform;
+        CommandServer previousServer = commandServer;
         platform = null;
-        if (server != null) AppLogger.log(this, "INFO", "代理資料面停止");
+        commandServer = null;
+        if (previousPlatform != null) previousPlatform.onNetworkChanged = null;
+        if (previousPlatform != null) previousPlatform.closeTun();
+        try { if (previousServer != null) previousServer.closeService(); }
+        catch (Exception e) { AppLogger.log(this, "WARN", "資料面關閉失敗=" + describe(e)); }
+        try { if (previousServer != null) previousServer.close(); }
+        catch (Exception e) { AppLogger.log(this, "WARN", "控制通道關閉失敗=" + describe(e)); }
     }
 
-    private void startEngine() {
+    private void submit(Runnable operation) {
+        ENGINE.execute(() -> {
+            AtomicBoolean finished = new AtomicBoolean();
+            AtomicBoolean timedOut = new AtomicBoolean();
+            Runnable timeout = () -> {
+                if (finished.get()) return;
+                // A stuck JNI call must not silently release the service's VPN descriptor.
+                if (wanted && lease.active()) {
+                    timedOut.set(true);
+                    stalled = true;
+                    cancelPendingWork();
+                    ++generation;
+                    publish(State.STALLED, "已保留 VPN，等待核心回應或手動中斷");
+                } else {
+                    android.os.Process.killProcess(android.os.Process.myPid());
+                }
+            };
+            main.postDelayed(timeout, CORE_TIMEOUT_MS);
+            try { operation.run(); }
+            finally {
+                finished.set(true);
+                main.removeCallbacks(timeout);
+                main.post(() -> {
+                    if (!timedOut.get() || !wanted || !stalled) return;
+                    stalled = false;
+                    recoverIfCurrent(generation, "核心已回應，重新建立連線");
+                });
+            }
+        });
+    }
+
+    private void startEngine(long token, boolean recovering) {
+        submit(() -> {
+            synchronized (LibboxRuntime.SOCKET_OWNER) {
+                if (generation == token) openEngine(token, recovering, true);
+            }
+        });
+    }
+
+    // Runs only on ENGINE. On sticky restart the old process no longer owns a TUN.
+    private void retainDuringRestart() throws Exception {
+        if (lease.active() || VpnService.prepare(this) != null) return;
+        VpnService.Builder b = new Builder().setSession("Chris Proxy")
+                .addAddress("172.19.0.1", 30).addAddress("fdfe:dcba:9876::1", 126)
+                .addRoute("0.0.0.0", 0).addRoute("::", 0)
+                .addDnsServer("172.19.0.2").addDisallowedApplication(getPackageName());
+        VpnExclusions.configure(this, b);
+        ParcelFileDescriptor guard = b.establish();
+        if (guard == null) throw new IOException("系統未建立防護介面");
+        keepTunnel(guard);
+    }
+
+    private void openEngine(long token, boolean recovering, boolean retryProbe) {
+        Built next = null;
         try {
-            AppLogger.log(this, "INFO", "VPN 啟動階段 1/4：讀取節點與規則");
-            String config = buildConfig();
-            AppLogger.log(this, "INFO", "VPN 啟動階段 2/4：初始化 sing-box");
+            closeEngine();
+            next = buildConfig(null);
             LibboxRuntime.ensureSetup(this);
             Libbox.promoteOOMDraft();
-            platform = new LibboxPlatform(this);
-            platform.onNetworkChanged = () -> {
-                CommandServer server = commandServer;
-                if (server != null) server.updateWIFIState();
-            };
-            ProxyCommandHandler handler = new ProxyCommandHandler(this, this::shutdown, this::reloadEngine);
-            commandServer = new CommandServer(handler, platform);
+            Libbox.checkConfig(next.config);
+            if (generation != token) return;
+            LibboxPlatform nextPlatform = new LibboxPlatform(this);
+            platform = nextPlatform;
+            nextPlatform.onNetworkChanged = () -> main.post(() -> networkEvent(token));
+            ProxyCommandHandler handler = new ProxyCommandHandler(this,
+                    () -> main.post(() -> recoverIfCurrent(token, "核心要求重新連線")),
+                    () -> main.post(() -> reloadEngine(token)));
+            commandServer = new CommandServer(handler, nextPlatform);
             commandServer.start();
-            AppLogger.log(this, "INFO", "VPN 啟動階段 3/4：驗證設定");
-            Libbox.checkConfig(config);
-            commandServer.startOrReloadService(config, new OverrideOptions());
-            state = State.RUNNING;
-            AppLogger.log(this, "INFO", "VPN 啟動階段 4/4：sing-box 資料面已啟動");
+            if (generation != token) return;
+            commandServer.startOrReloadService(next.config, new OverrideOptions());
+            ProbePlan plan = next.plan;
+            main.post(() -> ready(token, plan));
         } catch (Exception e) {
-            AppLogger.log(this, "ERROR", "資料面啟動失敗=" + describe(e));
-            fail(describe(e));
+            String message = e.getMessage();
+            if (retryProbe && generation == token && next != null && message != null
+                    && message.contains("127.0.0.1:" + next.plan.port + ":") && message.contains("address already in use")) {
+                openEngine(token, recovering, false);
+                return;
+            }
+            String reason = describe(e);
+            AppLogger.log(this, "ERROR", "資料面啟動失敗=" + reason);
+            main.post(() -> {
+                if (!wanted || generation != token) return;
+                if (recovering || lease.active()) recoverIfCurrent(token, reason);
+                else stopConnection(reason);
+            });
         }
     }
 
-    private String buildConfig() {
-        List<ProxyProfile> profiles = ProxyProfileStore.load(this);
+    private void ready(long token, ProbePlan plan) {
+        if (!wanted || token != generation) return;
+        engineReady = true;
+        applied = plan;
+        if (routes.finish()) {
+            reloadEngine(token);
+            return;
+        }
+        invalidateProbe();
+        if (platform == null || !platform.hasTun()) {
+            recoverIfCurrent(token, "VPN 介面未就緒");
+            return;
+        }
+        if (platform.monitorFailed()) {
+            recoverIfCurrent(token, "底層網路監聽未就緒");
+            return;
+        }
+        publish(State.VERIFYING, "");
+        scheduleProbe(250);
+    }
+
+    private void recoverIfCurrent(long token, String reason) {
+        if (!wanted || generation != token || stalled) return;
+        if (VpnService.prepare(this) != null) {
+            stopConnection("VPN 權限已撤銷");
+            return;
+        }
+        cancelPendingWork();
+        long now = SystemClock.elapsedRealtime();
+        android.content.SharedPreferences prefs = recoveryPrefs();
+        int attempt = VpnRecovery.nextAttempt(now, prefs.getLong(LAST_ATTEMPT, 0), prefs.getInt(ATTEMPTS, 0));
+        long delay = VpnRecovery.delayMillis(attempt);
+        prefs.edit().putInt(ATTEMPTS, attempt).putLong(LAST_ATTEMPT, now).apply();
+        long next = ++generation;
+        publish(State.RECONNECTING, reason + " · " + delay / 1000 + " 秒後重試");
+        submit(() -> {
+            if (generation != next) return;
+            try { retainDuringRestart(); }
+            catch (Exception e) {
+                AppLogger.log(this, "ERROR", "防護介面未建立，請確認系統 VPN 設定");
+            }
+            closeEngine(); // lease is released only on explicit stop/revoke or replaced by the next TUN
+        });
+        pendingRetry = () -> {
+            if (wanted && generation == next) startEngine(next, true);
+        };
+        main.postDelayed(pendingRetry, delay);
+    }
+
+    private void cancelProbe() {
+        main.removeCallbacks(healthCheck);
+        if (deadline != null) main.removeCallbacks(deadline);
+        deadline = null;
+        if (runningProbe != null) runningProbe.cancel();
+        if (pendingCheck != null) pendingCheck.cancel(true);
+        pendingCheck = null;
+        runningProbe = null;
+    }
+
+    private void invalidateProbe() {
+        cancelProbe();
+        link.invalidate();
+        verifiedAt = 0;
+        wifiBypass = false;
+    }
+
+    private void scheduleProbe(long delay) {
+        main.removeCallbacks(healthCheck);
+        if (wanted && engineReady && !routes.busy()) main.postDelayed(healthCheck, delay);
+    }
+
+    private void checkHealth() {
+        if (!wanted || !engineReady || runningProbe != null || routes.busy()) return;
+        LibboxPlatform current = platform;
+        ProbePlan plan = applied;
+        if (current == null || !current.hasTun() || !lease.active() || plan == null) {
+            recoverIfCurrent(generation, "VPN 介面失效");
+            return;
+        }
+        if (!current.hasNetwork()) {
+            current.reconcileMissingNetwork();
+            publish(State.WAITING, "");
+            scheduleProbe(15_000);
+            return;
+        }
+        boolean wifi = plan.wifiDirect(current.currentSsid());
+        if (wifi != wifiBypass) {
+            wifiBypass = wifi;
+            routes.networkChanged();
+            publish(State.VERIFYING, "");
+            refreshCore(generation, false);
+            return;
+        }
+        if (!wifi && plan.target == null) {
+            publish(State.RESTRICTED, "");
+            scheduleProbe(30_000);
+            return;
+        }
+        if (stale(SystemClock.elapsedRealtime()) || state == State.WAITING) publish(State.VERIFYING, "");
+        long ticket = link.ticket();
+        SocksProbe task = new SocksProbe();
+        runningProbe = task;
+        deadline = () -> completeProbe(ticket, task, task.failure());
+        main.postDelayed(deadline, CHECK_TIMEOUT_MS);
+        pendingCheck = checks.submit(() -> {
+            LinkHealth.Result result = task.check(plan, wifi);
+            main.post(() -> completeProbe(ticket, task, result));
+        });
+    }
+
+    private void completeProbe(long ticket, SocksProbe task, LinkHealth.Result result) {
+        if (!wanted || task != runningProbe || ticket != link.ticket()) return;
+        cancelProbe();
+        LinkHealth.Action action = link.accept(ticket, result);
+        if (action == LinkHealth.Action.HEALTHY) {
+            verifiedAt = SystemClock.elapsedRealtime();
+            publish(State.RUNNING, "");
+            scheduleProbe(link.delay());
+        } else if (action == LinkHealth.Action.REBUILD) {
+            recoverIfCurrent(generation, "本機核心連續無回應");
+        } else if (action != LinkHealth.Action.STALE) {
+            String why = result == LinkHealth.Result.LOCAL_FAILURE ? "核心入口未回應" : "出口 HTTPS 驗證失敗";
+            publish(State.DEGRADED, why);
+            if (action == LinkHealth.Action.RESET_NETWORK) refreshCore(generation, true);
+            else scheduleProbe(link.delay());
+        }
+    }
+
+    private void networkEvent(long token) {
+        if (!wanted || token != generation || !engineReady || routes.busy()) return;
+        boolean clearWifi = wifiBypass || (applied != null && !applied.directSsids.isEmpty());
+        invalidateProbe();
+        routes.networkChanged();
+        main.removeCallbacks(networkRefresh);
+        // Drop stale SSID state promptly, even while waiting for the next physical link.
+        if (clearWifi) submit(() -> {
+            if (generation != token || commandServer == null) return;
+            try { commandServer.updateWIFIState(); }
+            catch (RuntimeException e) {
+                main.post(() -> recoverIfCurrent(token, "更新 Wi-Fi 狀態失敗"));
+            }
+        });
+        if (platform == null || !platform.hasNetwork()) {
+            publish(State.WAITING, "");
+            scheduleProbe(15_000);
+            return;
+        }
+        publish(State.VERIFYING, "");
+        main.postDelayed(networkRefresh, COALESCE_MS);
+    }
+
+    private void resetOnChange() {
+        if (!engineReady || routes.busy()) return;
+        if (platform != null && applied != null) wifiBypass = applied.wifiDirect(platform.currentSsid());
+        refreshCore(generation, false);
+    }
+
+    private void refreshCore(long token, boolean outage) {
+        long ticket = link.ticket();
+        submit(() -> {
+            if (generation != token || commandServer == null) return;
+            try {
+                commandServer.updateWIFIState();
+                commandServer.resetNetwork();
+                main.post(() -> {
+                    if (generation != token || ticket != link.ticket() || !wanted || routes.busy()) return;
+                    routes.networkChanged();
+                    scheduleProbe(outage ? link.delay() : 250);
+                });
+            } catch (RuntimeException e) {
+                main.post(() -> {
+                    if (ticket == link.ticket()) recoverIfCurrent(token, "核心網路重設失敗");
+                });
+            }
+        });
+    }
+
+    private static final class Built {
+        final String config;
+        final ProbePlan plan;
+        Built(String config, ProbePlan plan) { this.config = config; this.plan = plan; }
+    }
+
+    private Built buildConfig(ProbePlan current) throws Exception {
+        List<ProxyProfile> profiles = ProxyProfileStore.readProfiles(this);
         if (profiles.isEmpty()) throw new IllegalStateException("沒有節點設定");
         ProxyProfile selected = ProxyProfileStore.selected(this);
         for (ProxyProfile profile : profiles) {
@@ -162,43 +533,27 @@ public final class ProxyVpnService extends VpnService {
             AppLogger.log(this, "INFO", "節點 " + profile.id() + " " + profile.type.name()
                     + (names.isEmpty() ? "" : " 參數名稱=" + names));
         }
-        String config = SingBoxConfig.build(profiles, selected, PolicyStore.load(this), RoutingStore.load(this),
-                RuleSetStore.loadEntries(this));
+        Policy policy = PolicyStore.load(this);
+        Routing routing = RoutingStore.load(this);
+        Map<String, AppRoute> apps = AppRouteStore.load(this, false);
+        String config = SingBoxConfig.build(profiles, selected, policy, routing,
+                RuleSetStore.loadEntries(this), apps);
         // Core log goes to a file next to the app log, so data-plane failures are diagnosable.
-        try {
-            org.json.JSONObject json = new org.json.JSONObject(config);
-            java.io.File core = new java.io.File(getFilesDir(), "logs/core.log");
-            // sing-box appends forever; start fresh once it passes 1 MB.
-            if (core.length() > 1024 * 1024 && !core.delete()) AppLogger.log(this, "WARN", "無法清理核心記錄");
-            json.getJSONObject("log").put("output", core.getPath());
-            if (probePort == 0) {
-                try (java.net.ServerSocket free = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
-                    probePort = free.getLocalPort();
-                } catch (java.io.IOException e) {
-                    probePort = 0;
-                }
-                probeUser = TransferServer.b64(TransferCrypto.random(9));
-                probePassword = TransferServer.b64(TransferCrypto.random(18));
+        org.json.JSONObject json = new org.json.JSONObject(config);
+        java.io.File core = new java.io.File(getFilesDir(), "logs/core.log");
+        if (core.length() > 1024 * 1024 && !core.delete()) AppLogger.log(this, "WARN", "無法清理核心記錄");
+        json.getJSONObject("log").put("output", core.getPath());
+        int port;
+        if (current == null) {
+            try (java.net.ServerSocket free = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+                port = free.getLocalPort();
             }
-            if (probePort > 0) {
-                json.getJSONArray("inbounds").put(new org.json.JSONObject()
-                        .put("type", PROBE_TYPE)
-                        .put("tag", PROBE_TAG)
-                        .put("listen", "127.0.0.1")
-                        .put("listen_port", probePort)
-                        .put("users", new org.json.JSONArray().put(new org.json.JSONObject()
-                                .put("username", probeUser).put("password", probePassword))));
-            }
-            return json.toString();
-        } catch (org.json.JSONException e) {
-            return config;
-        }
-    }
-
-    private void fail(String reason) {
-        lastError = reason;
-        state = State.FAILED;
-        shutdown();
+        } else port = current.port;
+        ProbePlan plan = new ProbePlan(port, TransferServer.b64(TransferCrypto.random(9)),
+                TransferServer.b64(TransferCrypto.random(18)),
+                ProbePlan.target(json.getJSONObject("route"), routing), policy.directSsids);
+        plan.install(json);
+        return new Built(json.toString(), plan);
     }
 
     /**
@@ -214,54 +569,96 @@ public final class ProxyVpnService extends VpnService {
         return message.length() > 300 ? message.substring(0, 300) : message;
     }
 
-    private void reloadEngine() {
-        engineExecutor.execute(() -> {
+    private void reloadEngine(long token) {
+        if (!wanted || stalled || generation != token || !routes.request(engineReady)) return;
+        invalidateProbe();
+        publish(State.VERIFYING, "");
+        ProbePlan old = applied;
+        submit(() -> {
+            if (generation != token || commandServer == null) return;
+            Built next;
             try {
-                if (commandServer == null || state != State.RUNNING) return;
-                String config = buildConfig();
-                Libbox.checkConfig(config);
-                commandServer.startOrReloadService(config, new OverrideOptions());
-                AppLogger.log(this, "INFO", "分流設定已套用（未中斷連線）");
+                next = buildConfig(old);
+                Libbox.checkConfig(next.config);
             } catch (Exception e) {
-                AppLogger.log(this, "ERROR", "重新載入失敗，沿用舊設定=" + describe(e));
+                AppLogger.log(this, "ERROR", "設定驗證失敗，沿用目前分流=" + describe(e));
+                main.post(() -> ready(token, old));
+                return;
+            }
+            try {
+                if (generation != token) return;
+                commandServer.startOrReloadService(next.config, new OverrideOptions());
+                AppLogger.log(this, "INFO", "分流設定已套用");
+                main.post(() -> ready(token, next.plan));
+            } catch (Exception e) {
+                main.post(() -> recoverIfCurrent(token, describe(e)));
             }
         });
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            shutdown();
+        latestStartId = startId;
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_STOP.equals(action)) {
+            stopConnection(null);
             return START_NOT_STICKY;
         }
-        if (intent != null && ACTION_RELOAD.equals(intent.getAction())) {
-            reloadEngine();
+        if (ACTION_CHECK.equals(action)) {
+            if (wanted && engineReady && !routes.busy() && runningProbe == null) {
+                publish(State.VERIFYING, "");
+                scheduleProbe(0);
+            }
+            return wanted ? START_STICKY : START_NOT_STICKY;
+        }
+        if (ACTION_RELOAD.equals(action)) {
+            reloadEngine(generation);
+            return wanted ? START_STICKY : START_NOT_STICKY;
+        }
+        if (wanted) return START_STICKY;
+        boolean redelivered = (flags & (START_FLAG_RETRY | START_FLAG_REDELIVERY)) != 0;
+        boolean explicit = ACTION_START.equals(action) && !redelivered;
+        boolean resume = recoveryPrefs().getBoolean(WANTED, false);
+        if (VpnService.prepare(this) != null || (!resume && (intent == null || ACTION_RESUME.equals(action) || redelivered))) {
+            if (ACTION_RESUME.equals(action)) enterForeground();
+            stopConnection(null);
             return START_NOT_STICKY;
         }
-        startIfNeeded();
-        // Not sticky: a crash must not turn into a silent restart loop.
-        // Android's always-on VPN setting restarts the service when the user wants that.
-        return START_NOT_STICKY;
+        wanted = true;
+        state = State.STARTING;
+        lastError = "";
+        enterForeground();
+        long token = ++generation;
+        if (resume && !explicit) {
+            recoverIfCurrent(token, "VPN 程序重新啟動");
+        } else {
+            recoveryPrefs().edit().putBoolean(WANTED, true).remove(ATTEMPTS).remove(LAST_ATTEMPT).commit();
+            startEngine(token, false);
+        }
+        return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        engineExecutor.execute(this::closeEngine);
+        unregisterReceiver(wakeReceiver);
+        wanted = false;
+        ++generation;
+        cancelPendingWork();
+        checks.shutdownNow();
+        submit(() -> {
+            closeEngine();
+            lease.close();
+        });
         if (state != State.FAILED) state = State.STOPPED;
-        engineExecutor.shutdown();
         super.onDestroy();
     }
 
     @Override
     public void onRevoke() {
-        AppLogger.log(this, "WARN", "系統撤銷 VPN 權限");
-        shutdown();
-        super.onRevoke();
-    }
-
-    @Override
-    public IBinder onBind(Intent intent) {
-        return super.onBind(intent);
+        main.post(() -> {
+            AppLogger.log(this, "WARN", "系統撤銷 VPN 權限");
+            stopConnection(null);
+        });
     }
 
     private Notification notification() {
@@ -270,7 +667,8 @@ public final class ProxyVpnService extends VpnService {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle(getString(R.string.app_name))
-                .setContentText(getString(R.string.vpn_notification))
+                .setContentText(state == State.RUNNING ? "已驗證 · " + direction() : state.label)
+                .setOnlyAlertOnce(true)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentIntent(pending)
                 .setOngoing(true)

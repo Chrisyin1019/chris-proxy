@@ -1,4 +1,1 @@
-# Local debug key
-
-`neutralproxy-debug.keystore` is intentionally ignored and must not be committed.
-Generate it locally with the documented script if a fresh checkout needs a debug APK.
+Development signing keys are generated locally by scripts/generate_debug_keystore.sh. Keep release signing material outside the checkout. See RELEASE.md.

@@ -11,6 +11,7 @@ import io.nekohasekai.libbox.SetupOptions;
  * CommandServer or CommandClient can open the control socket.
  */
 final class LibboxRuntime {
+    static final Object SOCKET_OWNER = new Object();
     private static boolean ready;
 
     private LibboxRuntime() {}

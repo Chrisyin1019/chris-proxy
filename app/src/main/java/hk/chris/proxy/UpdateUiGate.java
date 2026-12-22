@@ -4,12 +4,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
-/** UI-thread lifecycle gate. Workers retain BUSY until their terminal callback. */
+/** UI-thread lifecycle gate for one operation; late callbacks cannot unlock another job. */
 final class UpdateUiGate {
     private final BooleanSupplier activityAlive;
     private final Consumer<Runnable> dispatch;
     private final AtomicBoolean busy;
     private boolean destroyed;
+    private boolean ownsBusy;
 
     UpdateUiGate(BooleanSupplier activityAlive, Consumer<Runnable> dispatch, AtomicBoolean busy) {
         this.activityAlive = activityAlive;
@@ -19,7 +20,22 @@ final class UpdateUiGate {
 
     boolean isAlive() { return !destroyed && activityAlive.getAsBoolean(); }
 
-    boolean begin() { return isAlive() && busy.compareAndSet(false, true); }
+    boolean begin() {
+        if (!isAlive() || !busy.compareAndSet(false, true)) return false;
+        ownsBusy = true;
+        return true;
+    }
+
+    private void release() {
+        if (ownsBusy) { ownsBusy = false; busy.set(false); }
+    }
+
+    /** Each cancellable operation owns its own gate and temporary file. */
+    void cancel(Runnable dismiss) {
+        destroyed = true;
+        release();
+        dismissSafely(dismiss);
+    }
 
     void runIfAlive(Runnable update) {
         if (isAlive()) update.run();
@@ -32,16 +48,10 @@ final class UpdateUiGate {
 
     void complete(Runnable dismiss, Runnable update) {
         dispatch.accept(() -> {
-            busy.set(false);
+            release();
             dismissSafely(dismiss);
             runIfAlive(update);
         });
-    }
-
-    void destroy(Runnable dismiss) {
-        destroyed = true;
-        // Do not unlock while an old worker can still write the shared APK file.
-        dismissSafely(dismiss);
     }
 
     static void dismissSafely(Runnable dismiss) {

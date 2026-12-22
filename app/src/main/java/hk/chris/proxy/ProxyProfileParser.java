@@ -9,9 +9,17 @@ public final class ProxyProfileParser {
     public static ProxyProfile parse(String raw) {
         if (raw == null || raw.trim().isEmpty()) throw new IllegalArgumentException("代理內容不可為空");
         String normalized = raw.trim();
+        if (normalized.startsWith("[Interface]\r\n# ChrisProxy-WARP ")) {
+            normalized = normalized.replace("\r\n", "\n");
+        }
         ProxyProfile.Type type = ProxyProfile.detect(normalized);
         String label = type.name();
         int hash = normalized.indexOf('#');
+        if (WarpConfig.via(normalized) != null) {
+            label = "Cloudflare WARP";
+            hash = normalized.lastIndexOf("\n#");
+            if (hash >= 0) hash++;
+        }
         if (hash >= 0 && hash + 1 < normalized.length()) {
             String fragment = normalized.substring(hash + 1).trim();
             if (!fragment.isEmpty() && !fragment.contains("\n")) label = decodeLabel(fragment);
@@ -33,13 +41,16 @@ public final class ProxyProfileParser {
         ArrayList<ProxyProfile> result = new ArrayList<>();
         if (raw == null) return result;
         StringBuilder wireguard = new StringBuilder();
-        for (String line : raw.split("\\R")) {
-            if (line.trim().equalsIgnoreCase("[Interface]") || line.trim().equalsIgnoreCase("[Peer]") ||
-                    (wireguard.length() > 0 && !line.trim().isEmpty())) {
-                wireguard.append(line).append('\n');
-            } else if (line.trim().matches("(?i)(vless|ss|hy2|hysteria2)://.*")) {
-                result.add(parse(line.trim()));
+        for (String line : raw.split("(?<=\\n)", -1)) {
+            String value = line.trim();
+            boolean uri = value.matches("(?i)(vless|ss|hy2|hysteria2|wg)://.*");
+            boolean section = value.equalsIgnoreCase("[Interface]");
+            if ((uri || section) && wireguard.length() > 0) {
+                result.add(parse(wireguard.toString()));
+                wireguard.setLength(0);
             }
+            if (uri) result.add(parse(value));
+            else if (section || wireguard.length() > 0) wireguard.append(line);
         }
         if (wireguard.length() > 0) result.add(parse(wireguard.toString()));
         if (result.isEmpty()) result.add(parse(raw));

@@ -41,6 +41,7 @@ public final class RuleSetStore {
             JSONArray array = new JSONArray(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "[]"));
             for (int i = 0; i < array.length(); i++) {
                 JSONObject o = array.getJSONObject(i);
+                if (!o.optString("id").matches("[0-9a-f]{12}")) continue;
                 result.add(new RuleSet(o.getString("id"), o.optString("name"), o.optString("url"),
                         o.optInt("count"), o.optLong("updatedAt"), o.optString("error")));
             }
@@ -152,7 +153,7 @@ public final class RuleSetStore {
         }
     }
 
-    /** Fetches a list over http(s) with size and time limits. */
+    /** Fetches a list over HTTPS with size and time limits. */
     public static String download(String rawUrl) throws IOException {
         return new String(downloadBytes(rawUrl), StandardCharsets.UTF_8);
     }
@@ -160,33 +161,51 @@ public final class RuleSetStore {
     /** Raw bytes, for binary payloads such as sealed config files. */
     public static byte[] downloadBytes(String rawUrl) throws IOException {
         String value = rawUrl == null ? "" : rawUrl.trim();
-        if (!(value.startsWith("https://") || value.startsWith("http://"))) {
-            throw new IOException("網址必須以 http:// 或 https:// 開頭");
-        }
-        HttpURLConnection connection = (HttpURLConnection) new URL(value).openConnection();
-        try {
-            connection.setConnectTimeout(10000);
-            connection.setReadTimeout(20000);
-            connection.setInstanceFollowRedirects(true);
-            connection.setRequestProperty("User-Agent", "ChrisProxy");
-            int status = connection.getResponseCode();
-            if (status < 200 || status >= 300) throw new IOException("HTTP " + status);
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            try (InputStream input = connection.getInputStream()) {
-                byte[] buffer = new byte[16384];
-                int n;
-                while ((n = input.read(buffer)) != -1) {
-                    if (bytes.size() + n > MAX_DOWNLOAD_BYTES) throw new IOException("清單超過 8 MB");
-                    bytes.write(buffer, 0, n);
+        if (!isHttpsUrl(value)) throw new IOException("請輸入有效的 HTTPS 網址");
+        URL target = new URL(value);
+        for (int hop = 0; hop <= 5; hop++) {
+            HttpURLConnection connection = (HttpURLConnection) target.openConnection();
+            try {
+                connection.setConnectTimeout(10000);
+                connection.setReadTimeout(20000);
+                connection.setInstanceFollowRedirects(false);
+                connection.setRequestProperty("User-Agent", "ChrisProxy");
+                int status = connection.getResponseCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    String location = connection.getHeaderField("Location");
+                    if (location == null) throw new IOException("重新導向缺少網址");
+                    target = new URL(target, location);
+                    if (!isHttpsUrl(target.toString())) throw new IOException("重新導向必須使用 HTTPS");
+                    continue;
                 }
+                if (status < 200 || status >= 300) throw new IOException("HTTP " + status);
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try (InputStream input = connection.getInputStream()) {
+                    byte[] buffer = new byte[16384];
+                    int n;
+                    while ((n = input.read(buffer)) != -1) {
+                        if (bytes.size() + n > MAX_DOWNLOAD_BYTES) throw new IOException("清單超過 8 MB");
+                        bytes.write(buffer, 0, n);
+                    }
+                }
+                return bytes.toByteArray();
+            } finally {
+                connection.disconnect();
             }
-            return bytes.toByteArray();
-        } finally {
-            connection.disconnect();
+        }
+        throw new IOException("重新導向次數過多");
+    }
+
+    static boolean isHttpsUrl(String value) {
+        try {
+            java.net.URI uri = new java.net.URI(value);
+            return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null;
+        } catch (Exception e) {
+            return false;
         }
     }
 
-    private static void writeEntries(Context context, String id, RuleListParser.Parsed parsed) throws IOException {
+    private static synchronized void writeEntries(Context context, String id, RuleListParser.Parsed parsed) throws IOException {
         File target = file(context, id);
         File dir = target.getParentFile();
         if (dir != null && !dir.exists() && !dir.mkdirs()) throw new IOException("無法建立規則集資料夾");
@@ -214,6 +233,6 @@ public final class RuleSetStore {
     }
 
     private static File file(Context context, String id) {
-        return new File(new File(context.getFilesDir(), "rulesets"), id + ".list");
+        return new File(new File(context.getFilesDir(), "rulesets"), RuleSet.requireId(id) + ".list");
     }
 }

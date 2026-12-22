@@ -24,6 +24,29 @@ final class ProxyRuleAdapter {
         return Collections.unmodifiableList(result);
     }
 
+    static Result dryRun(Routing routing, Sample sample, Map<String, RuleListParser.Parsed> sets,
+                         AppRoute app, boolean wifiException) {
+        if (app == null) app = AppRoute.DEFAULT;
+        if (app.path == AppRoute.Path.BLOCK) return Result.finalTarget(RouteRule.TARGET_BLOCK, "應用分流 · 禁止連線");
+        InetAddress ip = literal(sample.ip);
+        if (ip != null) {
+            boolean v4 = ip.getAddress().length == 4;
+            if ((v4 && app.family == AppRoute.Family.V6) || (!v4 && app.family == AppRoute.Family.V4)) {
+                return Result.finalTarget(RouteRule.TARGET_BLOCK, "應用分流 · " + app.family.label);
+            }
+            if (ip.isSiteLocalAddress() || ip.isLoopbackAddress() || ip.isLinkLocalAddress()
+                    || (!v4 && (ip.getAddress()[0] & 0xfe) == 0xfc)) {
+                return Result.finalTarget(RouteRule.TARGET_DIRECT, "區域網路直連");
+            }
+        }
+        if (wifiException) return Result.finalTarget(RouteRule.TARGET_DIRECT, "Wi-Fi 直連例外");
+        if (app.path == AppRoute.Path.DIRECT) return Result.finalTarget(RouteRule.TARGET_DIRECT, "應用分流 · 本地直連");
+        if (app.path == AppRoute.Path.PROXY && routing.mode != Routing.Mode.DIRECT) {
+            return Result.finalTarget(RouteRule.TARGET_PROXY, "應用分流 · 使用代理");
+        }
+        return dryRun(routing, sample, sets);
+    }
+
     static Result dryRun(Routing routing, Sample sample, Map<String, RuleListParser.Parsed> ruleSets) {
         if (routing.mode == Routing.Mode.DIRECT) return Result.finalTarget(RouteRule.TARGET_DIRECT, "全部直連模式");
         if (routing.mode == Routing.Mode.GLOBAL) return Result.finalTarget(RouteRule.TARGET_PROXY, "全局代理模式");
@@ -70,12 +93,34 @@ final class ProxyRuleAdapter {
         return false;
     }
 
+    // A local rule preview must never resolve a typed hostname over the network.
+    static InetAddress literal(String input) {
+        try {
+            if (input.contains(":") && input.matches("[0-9A-Fa-f:.]+")) return InetAddress.getByName(input);
+            String[] octets = input.split("[.]", -1);
+            if (octets.length != 4) return null;
+            byte[] bytes = new byte[4];
+            for (int i = 0; i < bytes.length; i++) {
+                if (!octets[i].matches("[0-9]{1,3}")) return null;
+                int value = Integer.parseInt(octets[i]);
+                if (value > 255) return null;
+                bytes[i] = (byte) value;
+            }
+            return InetAddress.getByAddress(bytes);
+        } catch (java.net.UnknownHostException e) {
+            return null;
+        }
+    }
+
     private static boolean cidrMatches(String cidr, String candidate) {
         if (candidate.isEmpty()) return false;
         try {
             String[] parts = cidr.split("/", 2);
-            byte[] network = InetAddress.getByName(parts[0]).getAddress();
-            byte[] address = InetAddress.getByName(candidate).getAddress();
+            InetAddress base = literal(parts[0]);
+            InetAddress target = literal(candidate);
+            if (base == null || target == null) return false;
+            byte[] network = base.getAddress();
+            byte[] address = target.getAddress();
             if (network.length != address.length) return false;
             int prefix = Integer.parseInt(parts[1]);
             int bytes = prefix / 8;

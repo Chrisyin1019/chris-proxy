@@ -1,36 +1,20 @@
+import java.security.KeyStore
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
     id("com.android.application")
 }
 
-// Release key lives outside the project, like Chris Secure and the ERP app. Override the path
-// with CHRIS_PROXY_RELEASE_PROPERTIES. Keys: storeFile, storePassword,
-// keyAlias, keyPassword. Without it, assembleRelease produces an unsigned APK.
-val releasePropsFile = file(
-    System.getenv("CHRIS_PROXY_RELEASE_PROPERTIES")
-        ?: "${System.getProperty("user.home")}/Android/chris-proxy-release-keystore.properties"
-)
+// No implicit developer credentials or network endpoints in a public build.
+val releasePropsFile = System.getenv("CHRIS_PROXY_RELEASE_PROPERTIES")
+    ?.takeIf { it.isNotBlank() }?.let { file(it) }
 val releaseProps = Properties().apply {
-    // UTF-8 reader: the default ISO-8859-1 mangles non-ASCII paths (e.g. ~/文件/...).
-    if (releasePropsFile.exists()) releasePropsFile.reader(Charsets.UTF_8).use { load(it) }
+    releasePropsFile?.takeIf { it.isFile }?.reader(Charsets.UTF_8)?.use { load(it) }
 }
-
-val localPropsFile = rootProject.file("local.properties")
-val updatePropsFile = file(
-    System.getenv("CHRIS_PROXY_UPDATE_PROPERTIES")
-        ?: "${System.getProperty("user.home")}/Android/chris-proxy-update.properties"
-)
-val updateProps = Properties().apply {
-    if (updatePropsFile.exists()) updatePropsFile.reader(Charsets.UTF_8).use { load(it) }
-    if (localPropsFile.exists()) localPropsFile.reader(Charsets.UTF_8).use { load(it) }
-}
-// Release APKs must never inherit a private endpoint from local.properties or
-// the developer's external update properties. Only an explicit environment
-// variable can set a release feed; without it the in-app setting stays blank.
-val releaseUpdateUrl = System.getenv("CHRIS_PROXY_UPDATE_URL") ?: ""
-val debugUpdateUrl = System.getenv("CHRIS_PROXY_UPDATE_URL")
-    ?: updateProps.getProperty("updateUrl", "")
+val releaseUpdateUrl = System.getenv("CHRIS_PROXY_UPDATE_URL")?.trim().orEmpty()
+val mirrorRoot = System.getenv("CHRIS_PROXY_MIRROR_ROOT")?.trim().orEmpty()
+val devPassword = System.getenv("CHRIS_PROXY_DEV_PASSWORD")
 fun quotedUpdateUrl(value: String) =
     "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
@@ -39,12 +23,12 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        // Same family as hk.chris.shuangtie; never reuse another app's ID or key.
         applicationId = "hk.chris.proxy"
         minSdk = 26
         targetSdk = 36
-        versionCode = 16
-        versionName = "1.4.1"
+        buildConfigField("String", "UPDATE_MIRROR_ROOT", quotedUpdateUrl(mirrorRoot))
+        versionCode = 28
+        versionName = "1.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             // Target device is GrapheneOS on Pixel/ARM64. Avoid shipping
@@ -64,12 +48,12 @@ android {
 
     signingConfigs {
         create("projectDebug") {
-            storeFile = file("keys/neutralproxy-debug.keystore")
-            storePassword = "neutralproxy-debug-only"
-            keyAlias = "neutralproxy-debug"
-            keyPassword = "neutralproxy-debug-only"
+            storeFile = file("keys/chrisproxy-dev.keystore")
+            storePassword = devPassword
+            keyAlias = "chrisproxy-dev"
+            keyPassword = devPassword
         }
-        if (releasePropsFile.exists()) {
+        if (releasePropsFile?.isFile == true) {
             create("release") {
                 storeFile = file(releaseProps.getProperty("storeFile"))
                 storePassword = releaseProps.getProperty("storePassword")
@@ -81,7 +65,7 @@ android {
 
     buildTypes {
         debug {
-            buildConfigField("String", "DEFAULT_UPDATE_URL", quotedUpdateUrl(debugUpdateUrl))
+            buildConfigField("String", "DEFAULT_UPDATE_URL", quotedUpdateUrl(releaseUpdateUrl))
             // A project-local debug key is generated in keys/ and is never read
             // from the user's shared ~/.android/debug.keystore.
             signingConfig = signingConfigs.getByName("projectDebug")
@@ -102,6 +86,8 @@ android {
     }
 
     packaging {
+        // Compress the native core for downloads. Android extracts it at install time.
+        jniLibs.useLegacyPackaging = true
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
 
@@ -114,6 +100,27 @@ android {
         checkReleaseBuilds = true
     }
 }
+
+// Check the certificate on APK and bundle packaging, including aggregate builds.
+val verifyReleaseIdentity = tasks.register("verifyReleaseIdentity") {
+    doLast {
+        check(releasePropsFile?.isFile == true) { "缺少正式簽章設定，無法封裝 Release" }
+        val store = KeyStore.getInstance(file(releaseProps.getProperty("storeFile")),
+            releaseProps.getProperty("storePassword").toCharArray())
+        val certificate = requireNotNull(store.getCertificate(releaseProps.getProperty("keyAlias"))) {
+            "找不到正式簽章憑證"
+        }
+        val fingerprint = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+            .joinToString("") { "%02x".format(it) }
+        val expected = releaseProps.getProperty("certificateSha256")
+            ?: System.getenv("CHRIS_PROXY_SIGNER_SHA256").orEmpty()
+        check(fingerprint.equals(expected.trim().replace(":", ""), ignoreCase = true)) {
+            "請檢查正式憑證及 certificateSha256 指紋"
+        }
+    }
+}
+tasks.matching { it.name in setOf("packageRelease", "packageReleaseBundle", "signReleaseBundle") }
+    .configureEach { dependsOn(verifyReleaseIdentity) }
 
 // Some AndroidX transitive deps still pull the pre-1.8 kotlin-stdlib-jdk7/jdk8
 // jars, which duplicate classes now inside kotlin-stdlib (same fix as the ERP app).
