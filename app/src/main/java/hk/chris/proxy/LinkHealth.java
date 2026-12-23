@@ -3,7 +3,7 @@ package hk.chris.proxy;
 /** All decisions are serialized on the service main thread. */
 final class LinkHealth {
     enum Result { ONLINE, UNREACHABLE, LOCAL_FAILURE }
-    enum Action { HEALTHY, CONFIRM, RESET_NETWORK, REBUILD, BACK_OFF, STALE }
+    enum Action { HEALTHY, DIRECT_UNVERIFIED, CONFIRM, RESET_NETWORK, REBUILD, BACK_OFF, STALE }
     private long epoch;
     private int failures;
     private int localFailures;
@@ -16,11 +16,21 @@ final class LinkHealth {
     long ticket() { return epoch; }
 
     Action accept(long ticket, Result result) {
+        return accept(ticket, result, false, false);
+    }
+
+    Action accept(long ticket, Result result, boolean direct, boolean validated) {
         if (ticket != epoch) return Action.STALE;
         ++epoch; // a timeout and a late completion must never both count
         if (result == Result.ONLINE) {
             failures = localFailures = 0;
             return Action.HEALTHY;
+        }
+        // Authentication proves the local inlet is alive. Android's physical-network
+        // validation cannot prove an exit, but a missed 204 alone must not reset it.
+        if (direct && validated && result == Result.UNREACHABLE) {
+            failures = localFailures = 0;
+            return Action.DIRECT_UNVERIFIED;
         }
         failures = failures == 30 ? 25 : failures + 1; // keep the six-check cadence during long outages
         localFailures = result == Result.LOCAL_FAILURE ? localFailures + 1 : 0;

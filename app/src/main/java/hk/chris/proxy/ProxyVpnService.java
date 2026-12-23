@@ -43,7 +43,7 @@ public final class ProxyVpnService extends VpnService {
 
     enum State {
         STOPPED("未連線"), STARTING("連線中…"), VERIFYING("正在驗證連線"), RUNNING("已連線"),
-        WAITING("等待網路"), DEGRADED("連線異常"), RESTRICTED("規則已生效"),
+        WAITING("等待網路"), DIRECT_UNVERIFIED("直連已啟用"), DEGRADED("連線異常"), RESTRICTED("規則已生效"),
         RECONNECTING("正在恢復連線"), STALLED("核心無回應"), STOPPING("正在中斷…"), FAILED("連線失敗");
 
         final String label;
@@ -120,7 +120,8 @@ public final class ProxyVpnService extends VpnService {
     private final android.content.BroadcastReceiver wakeReceiver = new android.content.BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (wanted && engineReady && !routes.busy() && runningProbe == null
-                    && (stale(SystemClock.elapsedRealtime()) || state == State.WAITING || state == State.DEGRADED)) {
+                    && (stale(SystemClock.elapsedRealtime()) || state == State.WAITING || state == State.DEGRADED
+                    || state == State.DIRECT_UNVERIFIED)) {
                 publish(State.VERIFYING, "");
                 scheduleProbe(0);
             }
@@ -454,10 +455,29 @@ public final class ProxyVpnService extends VpnService {
     private void completeProbe(long ticket, SocksProbe task, LinkHealth.Result result) {
         if (!wanted || task != runningProbe || ticket != link.ticket()) return;
         cancelProbe();
-        LinkHealth.Action action = link.accept(ticket, result);
+        LibboxPlatform current = platform;
+        ProbePlan plan = applied;
+        if (current == null || !current.hasTun() || !lease.active() || plan == null) {
+            recoverIfCurrent(generation, "VPN 介面失效");
+            return;
+        }
+        if (!current.hasNetwork() || plan.wifiDirect(current.currentSsid()) != wifiBypass) {
+            networkEvent(generation);
+            return;
+        }
+        boolean direct = plan.isDirect(wifiBypass);
+        LinkHealth.Action action = link.accept(ticket, result, direct, current.validatedNetwork());
         if (action == LinkHealth.Action.HEALTHY) {
             verifiedAt = SystemClock.elapsedRealtime();
             publish(State.RUNNING, "");
+            scheduleProbe(link.delay());
+        } else if (action == LinkHealth.Action.DIRECT_UNVERIFIED) {
+            verifiedAt = 0;
+            publish(State.DIRECT_UNVERIFIED, "");
+            scheduleProbe(30_000);
+        } else if (action == LinkHealth.Action.CONFIRM && direct) {
+            verifiedAt = 0;
+            publish(State.VERIFYING, "");
             scheduleProbe(link.delay());
         } else if (action == LinkHealth.Action.REBUILD) {
             recoverIfCurrent(generation, "本機核心連續無回應");
@@ -667,7 +687,8 @@ public final class ProxyVpnService extends VpnService {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle(getString(R.string.app_name))
-                .setContentText(state == State.RUNNING ? "已驗證 · " + direction() : state.label)
+                .setContentText(state == State.RUNNING ? "已驗證 · " + direction()
+                        : state == State.DIRECT_UNVERIFIED ? direction() + " · 出口待驗證" : state.label)
                 .setOnlyAlertOnce(true)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentIntent(pending)

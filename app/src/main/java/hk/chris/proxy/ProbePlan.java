@@ -46,6 +46,10 @@ final class ProbePlan {
         return ssid != null && !ssid.startsWith("<") && directSsids.contains(ssid.trim());
     }
 
+    boolean isDirect(boolean wifi) {
+        return wifi || SingBoxConfig.DIRECT.equals(target);
+    }
+
     String username(boolean wifi) { return wifi ? user + "-wifi" : user; }
 
     private JSONObject account(boolean wifi) throws JSONException {

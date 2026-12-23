@@ -460,7 +460,9 @@ public final class MainActivity extends AppCompatActivity {
         if (compact) page.addView(modeLabel);
 
         String path;
-        if (healthy) path = ProxyVpnService.direction();
+        boolean directPending = state == ProxyVpnService.State.DIRECT_UNVERIFIED;
+        if (directPending) path = ProxyVpnService.direction() + " · 系統網路可用";
+        else if (healthy) path = ProxyVpnService.direction();
         else if (state == ProxyVpnService.State.STOPPED) path = "VPN 尚未啟動";
         else if (state == ProxyVpnService.State.WAITING) path = "已保留 VPN，網路恢復後會自動驗證。";
         else if (state == ProxyVpnService.State.RESTRICTED) path = "規則禁止預設連線";
@@ -506,6 +508,9 @@ public final class MainActivity extends AppCompatActivity {
             verifiedLabel = infoRow("最近驗證", verifiedText(), this::checkNow);
             muted(ProxyVpnService.wifiBypass() ? "此 Wi-Fi 已設為直連。離開後會恢復分流。"
                     : "出口 IP 來自測試連線。各 App 依分流設定連線。");
+        } else if (directPending) {
+            infoRow("出口驗證", "點按重新檢查", this::checkNow);
+            muted("系統網路已通過驗證，直連測試站尚未回應。VPN 會保留並自動重試。");
         } else if (live) {
             muted("連線驗證成功後才會顯示出口 IP。");
         }
@@ -519,7 +524,8 @@ public final class MainActivity extends AppCompatActivity {
         }
         int subFailed = 0;
         for (SubscriptionStore.Subscription sub : SubscriptionStore.list(this)) if (!sub.error.isEmpty()) subFailed++;
-        int lastFailed = state == ProxyVpnService.State.FAILED || (live && !healthy && state != ProxyVpnService.State.RESTRICTED) ? 1 : 0;
+        int lastFailed = state == ProxyVpnService.State.FAILED || state == ProxyVpnService.State.DEGRADED
+                || state == ProxyVpnService.State.STALLED || state == ProxyVpnService.State.RECONNECTING ? 1 : 0;
         int orphans = RoutingStore.orphaned(routing, profiles).size();
         int items = (lastFailed > 0 ? 1 : 0) + (orphans > 0 ? 1 : 0) + (failed > 0 ? 1 : 0) + (stale > 0 ? 1 : 0) + (subFailed > 0 ? 1 : 0);
         if (items == 0) return;

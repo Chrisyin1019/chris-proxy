@@ -57,6 +57,8 @@ final class LibboxPlatform implements PlatformInterface {
 
     boolean hasNetwork() { return !blocked && defaultNetwork != null; }
 
+    boolean validatedNetwork() { return hasNetwork() && validated; }
+
     // Recover a missing callback after sleep. Never override an explicit blocked state.
     void reconcileMissingNetwork() {
         Handler handler = networkHandler;
@@ -265,6 +267,7 @@ final class LibboxPlatform implements PlatformInterface {
                 defaultNetwork = active;
                 NetworkCapabilities caps = connectivity.getNetworkCapabilities(active);
                 wifi = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+                validated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
                 lastLink = connectivity.getLinkProperties(active);
                 if (lastLink != null) notifyInterface(active, lastLink);
                 networkChanged();

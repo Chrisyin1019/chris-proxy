@@ -74,4 +74,39 @@ public class VpnRecoveryTest {
         assertFalse(lease.active());
         assertEquals(java.util.Arrays.asList(1, 2), closed);
     }
+
+    @Test public void validatedDirectMissDoesNotClaimVerifiedOrResetConnections() {
+        LinkHealth h = new LinkHealth();
+        for (int i = 0; i < 36; i++) {
+            long ticket = h.ticket();
+            assertEquals(DIRECT_UNVERIFIED, h.accept(ticket, UNREACHABLE, true, true));
+            assertEquals(STALE, h.accept(ticket, ONLINE, true, true));
+        }
+        assertEquals(HEALTHY, h.accept(h.ticket(), ONLINE, true, true));
+    }
+
+    @Test public void androidValidationNeverSubstitutesForProxyOrLocalCore() {
+        LinkHealth h = new LinkHealth();
+        assertEquals(CONFIRM, h.accept(h.ticket(), UNREACHABLE, false, true));
+        assertEquals(RESET_NETWORK, h.accept(h.ticket(), UNREACHABLE, false, true));
+        h.invalidate();
+        assertEquals(CONFIRM, h.accept(h.ticket(), UNREACHABLE, true, false));
+        assertEquals(RESET_NETWORK, h.accept(h.ticket(), UNREACHABLE, true, false));
+        h.invalidate();
+        assertEquals(CONFIRM, h.accept(h.ticket(), LOCAL_FAILURE, true, true));
+        assertEquals(RESET_NETWORK, h.accept(h.ticket(), LOCAL_FAILURE, true, true));
+        assertEquals(REBUILD, h.accept(h.ticket(), LOCAL_FAILURE, true, true));
+    }
+
+    @Test public void directWifiDoesNotCarryOverToProxyWhenLeaving() {
+        ProbePlan plan = new ProbePlan(43210, "probe", "pw", "proxy", java.util.Collections.singleton("demo"));
+        LinkHealth h = new LinkHealth();
+        long ticket = h.ticket();
+        assertTrue(plan.isDirect(plan.wifiDirect("demo")));
+        h.invalidate();
+        assertEquals(STALE, h.accept(ticket, UNREACHABLE, true, true));
+        assertFalse(plan.isDirect(plan.wifiDirect("other")));
+        assertFalse(plan.isDirect(plan.wifiDirect("<未知 SSID>")));
+        assertTrue(new ProbePlan(43210, "probe", "pw", "direct", java.util.Collections.emptySet()).isDirect(false));
+    }
 }
