@@ -86,14 +86,28 @@ final class ProxyUpdater {
 
         Job(URL url) { this.url = url; }
 
-        synchronized public HttpURLConnection open() throws IOException {
+        public HttpURLConnection open() throws IOException {
+            return connect(url);
+        }
+
+        public HttpURLConnection redirect(String location) throws IOException {
+            if (!UpdatePolicy.usesGitHub()) throw new IOException("不允許更新站轉址");
+            return connect(GitHubRelease.assetRedirect(location));
+        }
+
+        private synchronized HttpURLConnection connect(URL address) throws IOException {
             check();
-            HttpURLConnection c = (HttpURLConnection) url.openConnection();
+            HttpURLConnection c = (HttpURLConnection) address.openConnection();
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(10000);
             c.setReadTimeout(20000);
             c.setUseCaches(false);
             c.setRequestProperty("Accept-Encoding", "identity");
+            if (UpdatePolicy.usesGitHub()) {
+                c.setRequestProperty("User-Agent", "Chris-Proxy-Android");
+                if (GitHubRelease.API.equals(address.toExternalForm()))
+                    c.setRequestProperty("Accept", "application/vnd.github+json");
+            }
             socket = c;
             return c;
         }
@@ -178,10 +192,22 @@ final class ProxyUpdater {
     void check() { check(null); }
 
     void check(String custom) {
-        String feed = custom == null || custom.trim().isEmpty() ? UpdatePolicy.getUpdateUrl(activity) : custom.trim();
+        boolean github = UpdatePolicy.usesGitHub();
+        String feed = github || custom == null || custom.trim().isEmpty()
+                ? UpdatePolicy.getUpdateUrl(activity) : custom.trim();
         if (feed.isEmpty()) { error("請先在設定中填寫更新伺服器網址。"); return; }
         try {
-            new Job(UpdatePolicy.checkedUrl(feed)).start("檢查更新", job -> {
+            new Job(UpdatePolicy.checkedUrl(feed)).start(github ? "檢查 GitHub Releases" : "檢查更新", job -> {
+                PackageInfo installed = activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0);
+                if (github) {
+                    UpdateFeed.Response data = FEED.read(job.url, job);
+                    GitHubRelease release = GitHubRelease.parse(new JSONObject(data.body));
+                    data.remember();
+                    if (!release.newerThan(installed.versionName))
+                        return () -> toast("目前已是最新版本 " + installed.versionName);
+                    return offer(installed.versionName, release.version, release.notes, release.url,
+                            0, release.size, release.sha256, false, release);
+                }
                 boolean official = DualFeed.enabledFor(feed);
                 UpdateFeed.Response response = official ? null : FEED.read(job.url, job);
                 JSONObject manifest = official ? DualFeed.latest(site -> {
@@ -200,22 +226,27 @@ final class ProxyUpdater {
                 long bytes = manifest.has("size") ? manifest.getLong("size") : -1;
                 if (manifest.has("size") && (bytes <= 0 || bytes > ApkTransfer.LIMIT)) throw new IOException("更新套件大小無效");
                 if (response != null) response.remember();
-                PackageInfo installed = activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0);
                 if (code <= version(installed)) return () -> toast("目前已是最新版本 " + installed.versionName);
                 String version = manifest.optString("version", String.valueOf(code));
-                String detail = installed.versionName + " → " + version + (bytes > 0 ? " · 安裝檔 " + size(bytes) : "");
-                String notes = manifest.optString("notes");
-                return () -> show(dialog().setTitle("Chris Proxy " + version)
-                        .setMessage(notes.isEmpty() ? detail : detail + "\n\n" + notes)
-                        .setNegativeButton("稍後", null)
-                        .setPositiveButton("下載並安裝", (d, w) -> download(url, code, bytes, hash, official)).create());
+                return offer(installed.versionName, version, manifest.optString("notes"), url,
+                        code, bytes, hash, official, null);
             });
         } catch (Exception e) { error("更新伺服器網址無效"); }
     }
 
     private String size(long bytes) { return Formatter.formatShortFileSize(activity, bytes); }
 
-    private void download(URL url, long code, long bytes, String hash, boolean official) {
+    private Runnable offer(String current, String version, String notes, URL url, long code, long bytes,
+                           String hash, boolean official, GitHubRelease github) {
+        String detail = current + " → " + version + (bytes > 0 ? " · 安裝檔 " + size(bytes) : "");
+        return () -> show(dialog().setTitle("Chris Proxy " + version)
+                .setMessage(notes.isEmpty() ? detail : detail + "\n\n" + notes)
+                .setNegativeButton("稍後", null)
+                .setPositiveButton("下載並安裝", (d, w) ->
+                        download(url, code, bytes, hash, official, github)).create());
+    }
+
+    private void download(URL url, long code, long bytes, String hash, boolean official, GitHubRelease github) {
         new Job(url).start("準備更新", job -> {
             File dir = new File(activity.getCacheDir(), "updates");
             Files.createDirectories(dir.toPath());
@@ -227,7 +258,7 @@ final class ProxyUpdater {
                     && (f.getName().endsWith(".part") || f.getName().endsWith(".apk")));
             if (expired != null) for (File file : expired) file.delete();
             if (ApkTransfer.matches(job, apk, bytes, hash, new byte[256 << 10])) {
-                verifyPackage(apk, code);
+                verifyPackage(apk, code, github);
             } else {
                 File part = File.createTempFile("proxy-", ".part", dir);
                 try {
@@ -244,7 +275,7 @@ final class ProxyUpdater {
                         }
                     }
                     job.check();
-                    verifyPackage(part, code);
+                    verifyPackage(part, code, github);
                     job.check();
                     Files.move(part.toPath(), apk.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                 } finally { part.delete(); }
@@ -283,13 +314,14 @@ final class ProxyUpdater {
     private void error(String detail) {
         show(dialog().setTitle("更新未完成").setMessage(detail).setPositiveButton("關閉", null).create());
     }
-    private void verifyPackage(File apk, long expected) throws Exception {
+    private void verifyPackage(File apk, long expected, GitHubRelease github) throws Exception {
         PackageManager pm = activity.getPackageManager();
         int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
         PackageInfo current = pm.getPackageInfo(activity.getPackageName(), flags);
         PackageInfo candidate = pm.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
         if (candidate == null || !activity.getPackageName().equals(candidate.packageName)
-                || version(candidate) != expected || version(candidate) <= version(current)) {
+                || version(candidate) <= version(current)
+                || (github == null ? version(candidate) != expected : !github.version.equals(candidate.versionName))) {
             throw new Exception("更新套件名稱或版本號無效");
         }
         if (!Arrays.equals(signers(current), signers(candidate))) {

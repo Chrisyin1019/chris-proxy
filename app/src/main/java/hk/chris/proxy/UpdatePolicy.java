@@ -16,7 +16,13 @@ final class UpdatePolicy {
         return BuildConfig.DEFAULT_UPDATE_URL != null ? BuildConfig.DEFAULT_UPDATE_URL.trim() : "";
     }
 
+    static boolean usesGitHub() {
+        return defaultFeed().isEmpty();
+    }
+
     static String getUpdateUrl(Context context) {
+        // A preference left by a different distribution must not change the public channel.
+        if (usesGitHub()) return GitHubRelease.API;
         SharedPreferences prefs = context.getSharedPreferences("chris_proxy_settings", Context.MODE_PRIVATE);
         String saved = prefs.getString(PREF_KEY_UPDATE_URL, "").trim();
         if (!saved.isEmpty()) {

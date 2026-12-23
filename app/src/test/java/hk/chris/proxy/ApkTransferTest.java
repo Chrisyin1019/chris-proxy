@@ -118,4 +118,39 @@ public class ApkTransferTest {
         assertThrows(InterruptedIOException.class, () -> transfer(src,false));
         assertEquals(1,src.calls);
     }
+
+    private static HttpURLConnection moved() {
+        return new HttpURLConnection(null) {
+            public int getResponseCode() { return 302; }
+            public String getHeaderField(String field) { return "test"; }
+            public void connect() {}
+            public void disconnect() {}
+            public boolean usingProxy() { return false; }
+        };
+    }
+
+    @Test public void redirectPreservesBothRanges() throws Exception {
+        Source src = new Source(apk(core,1024)) {
+            public HttpURLConnection open() { return moved(); }
+            public HttpURLConnection redirect(String location) {
+                assertEquals("test", location);
+                return super.open();
+            }
+        };
+        transfer(src, false);
+        assertEquals(2, src.calls);
+        assertTrue(src.received < src.bytes.length / 2);
+    }
+
+    @Test public void rejectsRedirectOnCustomFeedAndSecondHop() throws Exception {
+        Source custom = new Source(apk(core,1024)) {
+            public HttpURLConnection open() { return moved(); }
+        };
+        assertThrows(IOException.class, () -> transfer(custom, false));
+        Source loop = new Source(apk(core,1024)) {
+            public HttpURLConnection open() { return moved(); }
+            public HttpURLConnection redirect(String ignored) { return moved(); }
+        };
+        assertThrows(IOException.class, () -> transfer(loop, false));
+    }
 }

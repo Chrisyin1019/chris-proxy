@@ -6,7 +6,7 @@ plugins {
     id("com.android.application")
 }
 
-// No implicit developer credentials or network endpoints in a public build.
+// Public releases use GitHub. Other update sites require explicit build settings.
 val releasePropsFile = System.getenv("CHRIS_PROXY_RELEASE_PROPERTIES")
     ?.takeIf { it.isNotBlank() }?.let { file(it) }
 val releaseProps = Properties().apply {
@@ -27,8 +27,8 @@ android {
         minSdk = 26
         targetSdk = 36
         buildConfigField("String", "UPDATE_MIRROR_ROOT", quotedUpdateUrl(mirrorRoot))
-        versionCode = 28
-        versionName = "1.5.0"
+        versionCode = 29
+        versionName = "1.5.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             // Target device is GrapheneOS on Pixel/ARM64. Avoid shipping

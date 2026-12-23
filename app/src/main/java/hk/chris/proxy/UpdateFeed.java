@@ -63,6 +63,8 @@ final class UpdateFeed {
             connection.setConnectTimeout(timeout);
             connection.setReadTimeout(timeout);
             int status = connection.getResponseCode();
+            if (GitHubRelease.API.equals(url.toExternalForm()) && (status == 403 || status == 429))
+                throw new IOException("GitHub 暫時限制請求，請稍後再試");
             if (status != 200) throw new IOException("更新站回應 HTTP " + status);
             int length = connection.getContentLength();
             if (length > 32768) throw new IOException("更新資訊過大");

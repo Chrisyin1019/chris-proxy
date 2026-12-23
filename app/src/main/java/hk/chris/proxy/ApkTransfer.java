@@ -18,6 +18,9 @@ final class ApkTransfer {
 
     interface Request {
         HttpURLConnection open() throws IOException;
+        default HttpURLConnection redirect(String location) throws IOException {
+            throw new IOException("不允許更新站轉址");
+        }
         void close(HttpURLConnection connection);
         void check() throws InterruptedIOException;
         void progress(String phase, long ready, long total);
@@ -119,6 +122,15 @@ final class ApkTransfer {
         try {
             if (end >= 0) conn.setRequestProperty("Range", "bytes=" + start + "-" + end);
             int status = conn.getResponseCode();
+            if (status == 302 || status == 307) {
+                String location = conn.getHeaderField("Location");
+                request.close(conn);
+                conn = null;
+                request.check();
+                conn = request.redirect(location);
+                if (end >= 0) conn.setRequestProperty("Range", "bytes=" + start + "-" + end);
+                status = conn.getResponseCode();
+            }
             long length = conn.getContentLengthLong();
             boolean ranged = status == 206 && end >= 0;
             long expected = size;
@@ -151,7 +163,7 @@ final class ApkTransfer {
             }
             if (expected >= 0 && copied != expected) throw new IOException("下載不完整");
             return ranged;
-        } finally { request.close(conn); }
+        } finally { if (conn != null) request.close(conn); }
     }
 
     static boolean matches(Request request, File apk, long size, String hash, byte[] buffer) throws IOException {

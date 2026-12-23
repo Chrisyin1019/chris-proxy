@@ -2386,9 +2386,13 @@ public final class MainActivity extends AppCompatActivity {
         page.addView(card(0, "分享運行記錄", "App 與核心記錄，不含節點原文或密鑰", CardStyle.PLAIN, this::shareLogs));
 
         page.addView(sectionLabel("關於"));
-        page.addView(card(0, "檢查更新", "目前版本 " + versionName(), CardStyle.PLAIN, updater::check));
-        page.addView(card(0, "更新伺服器", UpdatePolicy.getUpdateUrl(this).isEmpty() ? "尚未設定" : UpdatePolicy.getUpdateUrl(this),
-                CardStyle.PLAIN, this::editUpdateServer));
+        boolean github = UpdatePolicy.usesGitHub();
+        String source = github ? " · GitHub Releases" : "";
+        page.addView(card(0, "檢查更新", "目前版本 " + versionName() + source, CardStyle.PLAIN, updater::check));
+        if (!github) {
+            page.addView(card(0, "更新伺服器", UpdatePolicy.getUpdateUrl(this),
+                    CardStyle.PLAIN, this::editUpdateServer));
+        }
         TextView version = text("Chris Proxy " + versionName(), 14, mutedColor());
         version.setGravity(Gravity.CENTER);
         version.setPadding(0, dp(12), 0, dp(12));
