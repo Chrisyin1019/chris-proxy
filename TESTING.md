@@ -1,3 +1,9 @@
+# Chris Proxy 1.5.1 公開版更新驗收
+
+- Release 單元測試 129 項通過，lint 為 0 個錯誤與 20 個警告。涵蓋正式標籤、版本排序、重複或缺少附件、錯誤摘要、限制轉址、Range 保留及取消。
+- Android 17 ARM64 實機使用獨立測試套件執行本版的 `UpdateFeed`、`GitHubRelease` 和 `ApkTransfer`。以已安裝的 1.5.0 為基準，發行前查得 1.5.0，發行後查得 1.5.1（29）。兩次皆從 GitHub 下載並驗證 SHA-256、版本與原簽章。
+- 此測試涵蓋更新查詢與實際下載。未在實機覆蓋原 App 或操作系統安裝器。GitHub Releases 上的 1.5.1 APK 另經完整下載，與本機正式 APK 逐位元組相同。
+
 # Chris Proxy 1.5.0 驗收
 
 ## Android 17 背景連線

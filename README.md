@@ -2,7 +2,7 @@
 
 Chris 系列的 Android 代理 App（`hk.chris.proxy`），針對 GrapheneOS / Android 17 保留正確的 SSID 權限邊界。
 
-**[下載 1.5.0 正式版 APK](https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.0/Chris-Proxy-1.5.0-arm64.apk)**　·　Android 8.0 以上　·　ARM64　·　[發行說明](https://github.com/Chrisyin1019/chris-proxy/releases/tag/v1.5.0)　·　[SHA-256](https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.0/SHA256SUMS)
+**[下載 1.5.1 正式版 APK](https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.1/Chris-Proxy-1.5.1-arm64.apk)**　·　Android 8.0 以上　·　ARM64　·　[發行說明](https://github.com/Chrisyin1019/chris-proxy/releases/tag/v1.5.1)　·　[SHA-256](https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.1/SHA256SUMS)
 
 公開版沿用原正式簽章，不含預設節點或私人 CA。**1.5.0 公開版請先手動覆蓋安裝一次**，升級到 1.5.1 後可在「設定 → 檢查更新」直接查詢 GitHub Releases。
 
