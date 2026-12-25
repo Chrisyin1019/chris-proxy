@@ -26,6 +26,11 @@ final class ProxyRuleAdapter {
 
     static Result dryRun(Routing routing, Sample sample, Map<String, RuleListParser.Parsed> sets,
                          AppRoute app, boolean wifiException) {
+        return dryRun(routing, sample, sets, app, wifiException, WifiPriority.WIFI);
+    }
+
+    static Result dryRun(Routing routing, Sample sample, Map<String, RuleListParser.Parsed> sets,
+                         AppRoute app, boolean wifiException, WifiPriority priority) {
         if (app == null) app = AppRoute.DEFAULT;
         if (app.path == AppRoute.Path.BLOCK) return Result.finalTarget(RouteRule.TARGET_BLOCK, "應用分流 · 禁止連線");
         InetAddress ip = literal(sample.ip);
@@ -39,12 +44,19 @@ final class ProxyRuleAdapter {
                 return Result.finalTarget(RouteRule.TARGET_DIRECT, "區域網路直連");
             }
         }
-        if (wifiException) return Result.finalTarget(RouteRule.TARGET_DIRECT, "Wi-Fi 直連例外");
+        boolean wifi = wifiException && priority.applies(routing.mode);
+        if (wifi && priority == WifiPriority.WIFI) return wifiDirect();
         if (app.path == AppRoute.Path.DIRECT) return Result.finalTarget(RouteRule.TARGET_DIRECT, "應用分流 · 本地直連");
         if (app.path == AppRoute.Path.PROXY && routing.mode != Routing.Mode.DIRECT) {
             return Result.finalTarget(RouteRule.TARGET_PROXY, "應用分流 · 使用代理");
         }
-        return dryRun(routing, sample, sets);
+        if (wifi && priority == WifiPriority.APPS) return wifiDirect();
+        Result result = dryRun(routing, sample, sets);
+        return wifi && result.rule == null ? wifiDirect() : result;
+    }
+
+    private static Result wifiDirect() {
+        return Result.finalTarget(RouteRule.TARGET_DIRECT, "Wi-Fi 直連");
     }
 
     static Result dryRun(Routing routing, Sample sample, Map<String, RuleListParser.Parsed> ruleSets) {

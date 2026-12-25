@@ -31,7 +31,7 @@ final class EgressProbe {
     static Result run(ProxyVpnService.State expected) {
         Result result = new Result();
         ProbePlan plan = ProxyVpnService.probePlan();
-        boolean wifi = ProxyVpnService.wifiBypass();
+        boolean wifi = ProxyVpnService.wifiMatched();
         try (Socket socket = new Socket(java.net.Proxy.NO_PROXY)) {
             if (ProxyVpnService.state() != expected || !canProbe(expected, plan == null ? 0 : plan.port)) {
                 throw new IllegalStateException("連線切換中或檢測入口尚未就緒");

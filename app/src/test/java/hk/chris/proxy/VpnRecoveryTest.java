@@ -102,11 +102,11 @@ public class VpnRecoveryTest {
         ProbePlan plan = new ProbePlan(43210, "probe", "pw", "proxy", java.util.Collections.singleton("demo"));
         LinkHealth h = new LinkHealth();
         long ticket = h.ticket();
-        assertTrue(plan.isDirect(plan.wifiDirect("demo")));
+        assertTrue(plan.isDirect(plan.matchesWifi("demo")));
         h.invalidate();
         assertEquals(STALE, h.accept(ticket, UNREACHABLE, true, true));
-        assertFalse(plan.isDirect(plan.wifiDirect("other")));
-        assertFalse(plan.isDirect(plan.wifiDirect("<未知 SSID>")));
+        assertFalse(plan.isDirect(plan.matchesWifi("other")));
+        assertFalse(plan.isDirect(plan.matchesWifi("<未知 SSID>")));
         assertTrue(new ProbePlan(43210, "probe", "pw", "direct", java.util.Collections.emptySet()).isDirect(false));
     }
 }

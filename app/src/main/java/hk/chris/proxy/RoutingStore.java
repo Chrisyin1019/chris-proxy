@@ -22,9 +22,26 @@ public final class RoutingStore {
 
     private RoutingStore() {}
 
+    static String file(String id) { return id.isEmpty() ? PREFS : PREFS + "_" + id; }
+
+    private static SharedPreferences prefs(Context context, String id) {
+        return context.getSharedPreferences(file(id), Context.MODE_PRIVATE);
+    }
+
+    static synchronized void initialize(Context context, String id, Routing routing) {
+        writeCurrent(prefs(context, id), routing, 1L, new ArrayList<>());
+    }
+
     public static synchronized Routing load(Context context) {
-        SharedPreferences p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        if (!p.getBoolean(MIGRATED, false)) return migrate(context);
+        return load(context, ModeStore.selected(context));
+    }
+
+    static synchronized Routing load(Context context, String id) {
+        SharedPreferences p = prefs(context, id);
+        if (!p.getBoolean(MIGRATED, false)) {
+            if (!id.isEmpty()) throw new IllegalArgumentException("自訂模式設定遺失");
+            return migrate(context);
+        }
         return readCurrent(context, p);
     }
 
@@ -61,12 +78,12 @@ public final class RoutingStore {
     }
 
     public static synchronized void save(Context context, Routing routing, String reason) {
-        SharedPreferences p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        if (!p.getBoolean(MIGRATED, false)) {
-            migrate(context);
-            p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        }
-        Routing previous = readCurrent(context, p);
+        save(context, ModeStore.selected(context), routing, reason);
+    }
+
+    static synchronized void save(Context context, String id, Routing routing, String reason) {
+        SharedPreferences p = prefs(context, id);
+        Routing previous = load(context, id);
         if (RoutingCodec.encode(previous).equals(RoutingCodec.encode(routing))) return;
         long previousVersion = Math.max(1L, p.getLong(VERSION, 1L));
         ArrayList<Version> history = new ArrayList<>(readHistory(p));
@@ -77,20 +94,20 @@ public final class RoutingStore {
     }
 
     public static synchronized long currentVersion(Context context) {
-        SharedPreferences p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences p = prefs(context, ModeStore.selected(context));
         if (!p.getBoolean(MIGRATED, false)) migrate(context);
         return Math.max(1L, p.getLong(VERSION, 1L));
     }
 
     public static synchronized List<Version> history(Context context) {
-        SharedPreferences p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences p = prefs(context, ModeStore.selected(context));
         if (!p.getBoolean(MIGRATED, false)) migrate(context);
         return new ArrayList<>(readHistory(p));
     }
 
     /** Restores a local rules-only snapshot and keeps the pre-rollback state recoverable. */
     public static synchronized Routing rollback(Context context, long version) {
-        SharedPreferences p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences p = prefs(context, ModeStore.selected(context));
         if (!p.getBoolean(MIGRATED, false)) migrate(context);
         ArrayList<Version> history = new ArrayList<>(readHistory(p));
         Version target = null;
@@ -163,9 +180,9 @@ public final class RoutingStore {
     private static Routing migrate(Context context) {
         Policy legacy = PolicyStore.load(context);
         Routing routing = Routing.fromLegacy(legacy);
-        writeCurrent(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE), routing, 1L, new ArrayList<>());
+        writeCurrent(prefs(context, ""), routing, 1L, new ArrayList<>());
         PolicyStore.save(context, new Policy(legacy.mode, legacy.directSsids,
-                new LinkedHashSet<>(), new LinkedHashSet<>(), legacy.blockedDomains, legacy.privateDns, legacy.adScope));
+                new LinkedHashSet<>(), new LinkedHashSet<>(), legacy.blockedDomains, legacy.privateDns, legacy.adScope, legacy.wifiPriority));
         if (!routing.rules.isEmpty()) {
             AppLogger.log(context, "INFO", "舊版白名單/黑名單已轉為分流規則，條數=" + routing.rules.size());
         }

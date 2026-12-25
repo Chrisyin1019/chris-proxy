@@ -41,6 +41,7 @@ public final class TransferBundle {
             Policy policy = PolicyStore.load(context);
             root.put("policy", new JSONObject()
                     .put("ssids", new JSONArray(policy.directSsids))
+                    .put("wifiPriority", policy.wifiPriority.name())
                     .put("privateDns", policy.privateDns)
                     .put("adScope", policy.adScope.name())
                     .put("blocked", new JSONArray(policy.blockedDomains)));
@@ -188,6 +189,7 @@ public final class TransferBundle {
         JSONArray rawBlocked = policyJson.optJSONArray("blocked");
         if (rawBlocked != null) for (int i = 0; i < rawBlocked.length(); i++) blocked.add(rawBlocked.getString(i));
         String dns = replace || policy.privateDns.isEmpty() ? policyJson.optString("privateDns") : policy.privateDns;
+        if (replace) retained.addAll(ModeStore.otherRuleSets(context));
         // All input sections have been read and validated before touching existing settings.
         ProxyProfileStore.replace(context, nodes);
         String selected = root.optString("selected");
@@ -201,7 +203,8 @@ public final class TransferBundle {
         RoutingStore.save(context, routing);
         PolicyStore.save(context, new Policy(Policy.Mode.PROXY_BLACKLIST, ssids, new LinkedHashSet<>(),
                 new LinkedHashSet<>(), blocked, dns,
-                replace ? Policy.AdScope.parse(policyJson.optString("adScope")) : policy.adScope));
+                replace ? Policy.AdScope.parse(policyJson.optString("adScope")) : policy.adScope,
+                replace ? WifiPriority.parse(policyJson.optString("wifiPriority")) : policy.wifiPriority));
 
         if (replace) {
             JSONObject ui = root.optJSONObject("ui");

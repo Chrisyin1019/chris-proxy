@@ -8,7 +8,7 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * App-wide policy: Wi-Fi networks that bypass the VPN, the ad-block domain
+ * App-wide policy: Wi-Fi exceptions inside the VPN, the ad-block domain
  * list and the in-app private DNS. Per-traffic routing lives in {@link Routing};
  * mode/direct/proxy domains are kept only to migrate old installs.
  */
@@ -57,6 +57,14 @@ public final class Policy {
 
     public Policy(Mode mode, Set<String> directSsids, Set<String> directDomains,
                   Set<String> proxyDomains, Set<String> blockedDomains, String privateDns, AdScope adScope) {
+        this(mode, directSsids, directDomains, proxyDomains, blockedDomains, privateDns, adScope, WifiPriority.WIFI);
+    }
+
+    final WifiPriority wifiPriority;
+
+    Policy(Mode mode, Set<String> directSsids, Set<String> directDomains, Set<String> proxyDomains,
+           Set<String> blockedDomains, String privateDns, AdScope adScope, WifiPriority priority) {
+        this.wifiPriority = priority;
         this.adScope = adScope;
         this.mode = mode == null ? Mode.PROXY_BLACKLIST : mode;
         this.directSsids = immutableNormalized(directSsids, false);
@@ -64,6 +72,16 @@ public final class Policy {
         this.proxyDomains = immutableNormalized(proxyDomains, true);
         this.blockedDomains = immutableNormalized(blockedDomains, true);
         this.privateDns = privateDns == null ? "" : privateDns.trim();
+    }
+
+    Policy withWifiPriority(WifiPriority priority) {
+        return new Policy(mode, directSsids, directDomains, proxyDomains, blockedDomains, privateDns, adScope, priority);
+    }
+
+    boolean matchesWifi(String ssid) { return matchesWifi(directSsids, ssid); }
+
+    static boolean matchesWifi(Set<String> ssids, String ssid) {
+        return ssid != null && !ssid.startsWith("<") && ssids.contains(ssid.trim());
     }
 
     public static Policy defaults() {

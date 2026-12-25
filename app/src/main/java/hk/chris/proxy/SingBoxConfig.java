@@ -130,15 +130,10 @@ final class SingBoxConfig {
         apps.restrictFamilies(rules, false);
         // LAN, router admin pages and printers never leave through a proxy.
         rules.put(new JSONObject().put("ip_is_private", true).put("action", "route").put("outbound", DIRECT));
-        // Wi-Fi exceptions: on these networks everything goes direct, in every mode.
-        // The VPN stays up, so leaving the Wi-Fi switches back to proxying by itself.
-        if (!policy.directSsids.isEmpty()) {
-            rules.put(new JSONObject().put("wifi_ssid", new JSONArray(policy.directSsids))
-                    .put("action", "route").put("outbound", DIRECT));
-        }
+        addWifi(rules, policy, routing, WifiPriority.WIFI, null);
 
         String finalOutbound;
-        boolean filterProxyRules = routing.mode == Routing.Mode.RULE
+        boolean filterProxyRules = (routing.mode == Routing.Mode.RULE || explicitGlobalApps(policy, routing))
                 && policy.adScope == Policy.AdScope.PROXY_ONLY && !policy.blockedDomains.isEmpty();
         JSONObject routeConfig = new JSONObject();
         if (filterProxyRules) {
@@ -153,12 +148,13 @@ final class SingBoxConfig {
         if (apps.direct.length() > 0) {
             rules.put(AppMatchers.match(apps.direct).put("action", "route").put("outbound", DIRECT));
         }
-        if (routing.mode == Routing.Mode.RULE && apps.proxy.length() > 0) {
+        if ((routing.mode == Routing.Mode.RULE || explicitGlobalApps(policy, routing)) && apps.proxy.length() > 0) {
             if (filterProxyRules) {
                 rules.put(AppMatchers.match(apps.proxy).put("rule_set", "ad-domains").put("action", "reject"));
             }
             rules.put(AppMatchers.match(apps.proxy).put("action", "route").put("outbound", PROXY));
         }
+        addWifi(rules, policy, routing, WifiPriority.APPS, null);
         switch (routing.mode) {
             case DIRECT:
                 finalOutbound = DIRECT;
@@ -182,6 +178,7 @@ final class SingBoxConfig {
                     }
                     rules.put(json);
                 }
+                addWifi(rules, policy, routing, WifiPriority.RULES, null);
                 finalOutbound = outboundFor(routing.finalTarget, nodeIds);
                 if (filterProxyRules && finalOutbound != null && !DIRECT.equals(finalOutbound)) {
                     rules.put(new JSONObject().put("rule_set", "ad-domains").put("action", "reject"));
@@ -197,6 +194,20 @@ final class SingBoxConfig {
                 .put("default_domain_resolver", "local")
                 .put("rules", rules)
                 .put("final", finalOutbound);
+    }
+
+    private static boolean explicitGlobalApps(Policy policy, Routing routing) {
+        return routing.mode == Routing.Mode.GLOBAL && policy.wifiPriority == WifiPriority.APPS
+                && !policy.directSsids.isEmpty();
+    }
+
+    // Insert the same exception at the same precedence in both routing and DNS.
+    private static void addWifi(JSONArray rules, Policy policy, Routing routing, WifiPriority position,
+                                String dnsServer) throws JSONException {
+        if (policy.directSsids.isEmpty() || policy.wifiPriority != position || !position.applies(routing.mode)) return;
+        rules.put(new JSONObject().put("wifi_ssid", new JSONArray(policy.directSsids))
+                .put("action", "route").put(dnsServer == null ? "outbound" : "server",
+                        dnsServer == null ? DIRECT : dnsServer));
     }
 
     private static void addBlocklist(JSONArray rules, Policy policy) throws JSONException {
@@ -284,17 +295,15 @@ final class SingBoxConfig {
         }
         JSONArray servers = dns.getJSONArray("servers");
         LinkedHashSet<String> remotes = new LinkedHashSet<>();
-        if (!policy.directSsids.isEmpty()) {
-            rules.put(new JSONObject().put("wifi_ssid", new JSONArray(policy.directSsids))
-                    .put("action", "route").put("server", directServer));
-        }
+        addWifi(rules, policy, routing, WifiPriority.WIFI, directServer);
         if (apps.direct.length() > 0) {
             rules.put(AppMatchers.match(apps.direct).put("action", "route").put("server", directServer));
         }
+        if ((routing.mode == Routing.Mode.RULE || explicitGlobalApps(policy, routing)) && apps.proxy.length() > 0) {
+            rules.put(AppMatchers.match(apps.proxy).put("action", "route").put("server", remoteFor(PROXY, remotes)));
+        }
+        addWifi(rules, policy, routing, WifiPriority.APPS, directServer);
         if (routing.mode == Routing.Mode.RULE) {
-            if (apps.proxy.length() > 0) {
-                rules.put(AppMatchers.match(apps.proxy).put("action", "route").put("server", remoteFor(PROXY, remotes)));
-            }
             for (RouteRule rule : ProxyRuleAdapter.enabledRules(routing)) {
                 if (RouteRule.TARGET_BLOCK.equals(rule.target)) continue;
                 JSONObject matcher = rule(rule, nodeIds, ruleSets);
@@ -306,6 +315,7 @@ final class SingBoxConfig {
                 rules.put(matcher.put("action", "route").put("server", server));
             }
         }
+        addWifi(rules, policy, routing, WifiPriority.RULES, directServer);
         String finalOutbound = routing.mode == Routing.Mode.GLOBAL ? PROXY : outboundFor(routing.finalTarget, nodeIds);
         String finalServer = finalOutbound == null || DIRECT.equals(finalOutbound)
                 ? directServer : remoteFor(finalOutbound, remotes);

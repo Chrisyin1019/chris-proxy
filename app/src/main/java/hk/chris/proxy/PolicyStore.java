@@ -27,7 +27,8 @@ public final class PolicyStore {
         }
         return new Policy(mode, readSet(p, SSIDS), readSet(p, DIRECT),
                 readSet(p, PROXY), readSet(p, BLOCKED), p.getString(PRIVATE_DNS, ""),
-                Policy.AdScope.parse(p.getString("ad_scope", "")));
+                Policy.AdScope.parse(p.getString("ad_scope", "")),
+                WifiPriority.parse(p.getString("wifi_priority", "")));
     }
 
     public static void save(Context context, Policy policy) {
@@ -38,6 +39,7 @@ public final class PolicyStore {
                 .putString(PROXY, join(policy.proxyDomains))
                 .putString(BLOCKED, join(policy.blockedDomains))
                 .putString("ad_scope", policy.adScope.name())
+                .putString("wifi_priority", policy.wifiPriority.name())
                 .putString(PRIVATE_DNS, policy.privateDns)
                 .apply();
     }

@@ -16,9 +16,16 @@ final class ProbePlan {
     final String user;
     final String password;
     final String target;
+    final String wifiTarget;
     final Set<String> directSsids;
 
     ProbePlan(int port, String user, String password, String target, Set<String> directSsids) {
+        this(port, user, password, target, directSsids, SingBoxConfig.DIRECT);
+    }
+
+    private ProbePlan(int port, String user, String password, String target, Set<String> directSsids,
+                      String wifiTarget) {
+        this.wifiTarget = wifiTarget;
         this.port = port;
         this.user = user;
         this.password = password;
@@ -42,12 +49,33 @@ final class ProbePlan {
         return RouteRule.TARGET_BLOCK.equals(routing.finalTarget) ? null : SingBoxConfig.DIRECT;
     }
 
-    boolean wifiDirect(String ssid) {
-        return ssid != null && !ssid.startsWith("<") && directSsids.contains(ssid.trim());
+    // Only probe proxy paths that can actually precede the compiled Wi-Fi rule.
+    static ProbePlan fromRoute(int port, String user, String password, JSONObject route, Routing routing,
+                               Policy policy) throws JSONException {
+        String normal = target(route, routing);
+        JSONArray rules = route.getJSONArray("rules");
+        String wifi = SingBoxConfig.DIRECT;
+        for (int i = 0; i < rules.length(); i++) {
+            JSONObject rule = rules.getJSONObject(i);
+            if (rule.has("wifi_ssid")) {
+                return new ProbePlan(port, user, password, normal, policy.directSsids, wifi);
+            }
+            String out = rule.optString("outbound");
+            if (SingBoxConfig.PROXY.equals(out) || (SingBoxConfig.DIRECT.equals(wifi) && out.startsWith("node-"))) {
+                wifi = out;
+            }
+        }
+        return new ProbePlan(port, user, password, normal, Collections.emptySet());
+    }
+
+    String outbound(boolean wifi) { return wifi ? wifiTarget : target; }
+
+    boolean matchesWifi(String ssid) {
+        return Policy.matchesWifi(directSsids, ssid);
     }
 
     boolean isDirect(boolean wifi) {
-        return wifi || SingBoxConfig.DIRECT.equals(target);
+        return SingBoxConfig.DIRECT.equals(outbound(wifi));
     }
 
     String username(boolean wifi) { return wifi ? user + "-wifi" : user; }
@@ -69,7 +97,7 @@ final class ProbePlan {
             users.put(account(true));
             // Require both the Android observation and libbox's SSID matcher to agree.
             rules.put(match(true).put("wifi_ssid", new JSONArray(directSsids))
-                    .put("action", "route").put("outbound", SingBoxConfig.DIRECT));
+                    .put("action", "route").put("outbound", wifiTarget));
         }
         if (target != null) rules.put(match(false).put("action", "route").put("outbound", target));
         rules.put(new JSONObject().put("inbound", TAG).put("action", "reject"));

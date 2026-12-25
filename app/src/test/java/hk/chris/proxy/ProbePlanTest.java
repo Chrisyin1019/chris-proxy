@@ -47,9 +47,9 @@ public class ProbePlanTest {
     @Test public void staleWifiCredentialsCannotMatchProxyOrGeneralRules() throws Exception {
         JSONObject box = config(Routing.defaults().withMode(Routing.Mode.GLOBAL), Collections.emptyMap());
         ProbePlan plan = new ProbePlan(45000, "one", "test", "proxy", Collections.singleton("office"));
-        assertTrue(plan.wifiDirect("office"));
-        assertFalse(plan.wifiDirect("<未知 SSID>"));
-        assertFalse(plan.wifiDirect("other"));
+        assertTrue(plan.matchesWifi("office"));
+        assertFalse(plan.matchesWifi("<未知 SSID>"));
+        assertFalse(plan.matchesWifi("other"));
         plan.install(box);
         JSONArray rules = box.getJSONObject("route").getJSONArray("rules");
         assertEquals("office", rules.getJSONObject(0).getJSONArray("wifi_ssid").getString(0));

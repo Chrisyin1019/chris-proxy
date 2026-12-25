@@ -60,20 +60,22 @@ public final class ProxyVpnService extends VpnService {
     static final String PROBE_TAG = ProbePlan.TAG;
     static final String PROBE_TYPE = "socks";
     private static volatile ProbePlan applied;
-    private static volatile boolean wifiBypass;
+    private static volatile boolean wifiMatched;
     private static volatile long verifiedAt;
     private static final long STALE_MS = 90_000;
     static ProbePlan probePlan() { return applied; }
-    static boolean wifiBypass() { return wifiBypass; }
+    static boolean wifiMatched() { return wifiMatched; }
+    private static volatile boolean rejectedSettings;
+    static boolean rejectedSettings() { return rejectedSettings; }
     static long verifiedAt() { return verifiedAt; }
     static boolean stale(long now) { return state == State.RUNNING && now - verifiedAt >= STALE_MS; }
     static String direction() {
         ProbePlan plan = applied;
         if (plan == null) return "";
-        if (wifiBypass) return "Wi-Fi 例外直連";
-        if (plan.target == null) return "預設禁止連線";
-        if (SingBoxConfig.DIRECT.equals(plan.target)) return "本地直連";
-        return SingBoxConfig.PROXY.equals(plan.target) ? "目前代理節點" : "指定代理節點";
+        String outbound = plan.outbound(wifiMatched);
+        if (outbound == null) return "預設禁止連線";
+        if (SingBoxConfig.DIRECT.equals(outbound)) return wifiMatched ? "Wi-Fi 直連" : "本地直連";
+        return SingBoxConfig.PROXY.equals(outbound) ? "目前代理節點" : "指定代理節點";
     }
 
     static void recheckIfStale(Context context) {
@@ -210,8 +212,9 @@ public final class ProxyVpnService extends VpnService {
         cancelProbe();
         link.invalidate();
         applied = null;
+        rejectedSettings = false;
         verifiedAt = 0;
-        wifiBypass = false;
+        wifiMatched = false;
         routes.reset();
     }
 
@@ -343,7 +346,12 @@ public final class ProxyVpnService extends VpnService {
     }
 
     private void ready(long token, ProbePlan plan) {
+        ready(token, plan, false);
+    }
+
+    private void ready(long token, ProbePlan plan, boolean rejected) {
         if (!wanted || token != generation) return;
+        rejectedSettings = rejected;
         engineReady = true;
         applied = plan;
         if (routes.finish()) {
@@ -405,7 +413,7 @@ public final class ProxyVpnService extends VpnService {
         cancelProbe();
         link.invalidate();
         verifiedAt = 0;
-        wifiBypass = false;
+        wifiMatched = false;
     }
 
     private void scheduleProbe(long delay) {
@@ -427,9 +435,9 @@ public final class ProxyVpnService extends VpnService {
             scheduleProbe(15_000);
             return;
         }
-        boolean wifi = plan.wifiDirect(current.currentSsid());
-        if (wifi != wifiBypass) {
-            wifiBypass = wifi;
+        boolean wifi = plan.matchesWifi(current.currentSsid());
+        if (wifi != wifiMatched) {
+            wifiMatched = wifi;
             routes.networkChanged();
             publish(State.VERIFYING, "");
             refreshCore(generation, false);
@@ -461,11 +469,11 @@ public final class ProxyVpnService extends VpnService {
             recoverIfCurrent(generation, "VPN 介面失效");
             return;
         }
-        if (!current.hasNetwork() || plan.wifiDirect(current.currentSsid()) != wifiBypass) {
+        if (!current.hasNetwork() || plan.matchesWifi(current.currentSsid()) != wifiMatched) {
             networkEvent(generation);
             return;
         }
-        boolean direct = plan.isDirect(wifiBypass);
+        boolean direct = plan.isDirect(wifiMatched);
         LinkHealth.Action action = link.accept(ticket, result, direct, current.validatedNetwork());
         if (action == LinkHealth.Action.HEALTHY) {
             verifiedAt = SystemClock.elapsedRealtime();
@@ -491,7 +499,7 @@ public final class ProxyVpnService extends VpnService {
 
     private void networkEvent(long token) {
         if (!wanted || token != generation || !engineReady || routes.busy()) return;
-        boolean clearWifi = wifiBypass || (applied != null && !applied.directSsids.isEmpty());
+        boolean clearWifi = wifiMatched || (applied != null && !applied.directSsids.isEmpty());
         invalidateProbe();
         routes.networkChanged();
         main.removeCallbacks(networkRefresh);
@@ -514,7 +522,7 @@ public final class ProxyVpnService extends VpnService {
 
     private void resetOnChange() {
         if (!engineReady || routes.busy()) return;
-        if (platform != null && applied != null) wifiBypass = applied.wifiDirect(platform.currentSsid());
+        if (platform != null && applied != null) wifiMatched = applied.matchesWifi(platform.currentSsid());
         refreshCore(generation, false);
     }
 
@@ -554,8 +562,13 @@ public final class ProxyVpnService extends VpnService {
                     + (names.isEmpty() ? "" : " 參數名稱=" + names));
         }
         Policy policy = PolicyStore.load(this);
-        Routing routing = RoutingStore.load(this);
-        Map<String, AppRoute> apps = AppRouteStore.load(this, false);
+        Routing routing;
+        Map<String, String> savedApps;
+        synchronized (RoutingStore.class) {
+            routing = RoutingStore.load(this);
+            savedApps = AppRouteStore.snapshot(this);
+        }
+        Map<String, AppRoute> apps = AppRouteStore.resolve(this, savedApps, false);
         String config = SingBoxConfig.build(profiles, selected, policy, routing,
                 RuleSetStore.loadEntries(this), apps);
         // Core log goes to a file next to the app log, so data-plane failures are diagnosable.
@@ -569,9 +582,8 @@ public final class ProxyVpnService extends VpnService {
                 port = free.getLocalPort();
             }
         } else port = current.port;
-        ProbePlan plan = new ProbePlan(port, TransferServer.b64(TransferCrypto.random(9)),
-                TransferServer.b64(TransferCrypto.random(18)),
-                ProbePlan.target(json.getJSONObject("route"), routing), policy.directSsids);
+        ProbePlan plan = ProbePlan.fromRoute(port, TransferServer.b64(TransferCrypto.random(9)),
+                TransferServer.b64(TransferCrypto.random(18)), json.getJSONObject("route"), routing, policy);
         plan.install(json);
         return new Built(json.toString(), plan);
     }
@@ -602,7 +614,7 @@ public final class ProxyVpnService extends VpnService {
                 Libbox.checkConfig(next.config);
             } catch (Exception e) {
                 AppLogger.log(this, "ERROR", "設定驗證失敗，沿用目前分流=" + describe(e));
-                main.post(() -> ready(token, old));
+                main.post(() -> ready(token, old, true));
                 return;
             }
             try {

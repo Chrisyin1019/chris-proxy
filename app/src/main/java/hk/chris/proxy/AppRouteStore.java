@@ -10,8 +10,27 @@ import java.util.TreeMap;
 final class AppRouteStore {
     private AppRouteStore() {}
 
+    static String file(String id) { return id.isEmpty() ? "app_routes_v1" : "app_routes_v1_" + id; }
+
+    static SharedPreferences prefs(Context context, String id) {
+        return context.getSharedPreferences(file(id), Context.MODE_PRIVATE);
+    }
+
     private static SharedPreferences prefs(Context context) {
-        return context.getSharedPreferences("app_routes_v1", Context.MODE_PRIVATE);
+        return prefs(context, ModeStore.selected(context));
+    }
+
+    static Map<String, String> snapshot(Context context) {
+        Map<String, String> raw = new TreeMap<>();
+        for (Map.Entry<String, ?> e : prefs(context).getAll().entrySet()) {
+            if (e.getValue() instanceof String) raw.put(e.getKey(), (String) e.getValue());
+        }
+        return raw;
+    }
+
+    static boolean inAnyMode(Context context, String pkg) {
+        for (String id : ModeStore.ids(context)) if (prefs(context, id).contains(pkg)) return true;
+        return false;
     }
 
     static int count(Context context) { return prefs(context).getAll().size(); }
@@ -39,9 +58,13 @@ final class AppRouteStore {
 
     // A null entry stays visible for removal, but never enters the core config.
     static Map<String, AppRoute> load(Context context, boolean includeInactive) {
+        return resolve(context, snapshot(context), includeInactive);
+    }
+
+    static Map<String, AppRoute> resolve(Context context, Map<String, String> raw, boolean includeInactive) {
         Map<String, AppRoute> apps = new TreeMap<>();
         java.util.List<String> excluded = VpnExclusions.packages(context);
-        for (Map.Entry<String, ?> entry : prefs(context).getAll().entrySet()) {
+        for (Map.Entry<String, String> entry : raw.entrySet()) {
             String pkg = entry.getKey();
             AppRoute route = excluded.contains(pkg) && VpnExclusions.valid(context, pkg) ? null
                     : AppRoute.decode(String.valueOf(entry.getValue()), VpnExclusions.identity(context, pkg));

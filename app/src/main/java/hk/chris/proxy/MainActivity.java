@@ -440,13 +440,19 @@ public final class MainActivity extends AppCompatActivity {
         LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(12), dp(12));
         dotParams.setMargins(dp(2), 0, dp(12), 0);
         statusRow.addView(dot, dotParams);
-        boolean compact = getResources().getConfiguration().screenWidthDp < 370
+        String savedMode = ModeStore.label(this, routing);
+        boolean onWifi = matchesDirectWifi(ssid) && policy.wifiPriority.applies(routing.mode);
+        boolean autoDirect = onWifi && policy.wifiPriority == WifiPriority.WIFI;
+        String displayedMode = autoDirect ? ModeStore.WIFI : savedMode;
+        TextView modeLabel = text(displayedMode + " ▾", 16, accentColor());
+        boolean compact = modeLabel.getPaint().measureText(modeLabel.getText().toString())
+                > getResources().getDisplayMetrics().widthPixels * .40f
+                || getResources().getConfiguration().screenWidthDp < 370
                 || getResources().getConfiguration().fontScale > 1.20f;
         TextView big = text(stateLabel(state), compact ? 23 : 28, textColor());
         big.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         big.setTypeface(null, Typeface.BOLD);
         statusRow.addView(big, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView modeLabel = text(routing.mode.label + " ▾", 16, accentColor());
         modeLabel.setGravity(Gravity.CENTER_VERTICAL);
         modeLabel.setMinimumHeight(dp(48));
         modeLabel.setPadding(dp(compact ? 0 : 12), 0, dp(4), 0);
@@ -454,10 +460,15 @@ public final class MainActivity extends AppCompatActivity {
         getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
         modeLabel.setBackgroundResource(ripple.resourceId);
         modeLabel.setOnClickListener(v -> chooseMode());
-        modeLabel.setContentDescription("出站模式：" + routing.mode.label + "，點一下切換");
+        modeLabel.setContentDescription("出站模式：" + displayedMode + "，點一下切換");
         if (!compact) statusRow.addView(modeLabel);
         page.addView(statusRow);
         if (compact) page.addView(modeLabel);
+        if (ProxyVpnService.rejectedSettings()) {
+            page.addView(card(0, "新設定未套用", "VPN 仍按先前設定分流。點按查看記錄。",
+                    CardStyle.WARNING, this::showLogs));
+        } else if (autoDirect) muted("離開直連 Wi-Fi 後使用「" + savedMode + "」");
+        else if (onWifi) muted(policy.wifiPriority.label + " · 未命中的流量在此 Wi-Fi 直連");
 
         String path;
         boolean directPending = state == ProxyVpnService.State.DIRECT_UNVERIFIED;
@@ -469,7 +480,7 @@ public final class MainActivity extends AppCompatActivity {
         else if (!ProxyVpnService.lastError().isEmpty()) path = ProxyVpnService.lastError();
         else if (state == ProxyVpnService.State.STOPPING) path = "正在關閉 VPN";
         else path = "正在確認 VPN 和出口能否連線";
-        TextView pathLabel = text(path, 16, healthy && ProxyVpnService.wifiBypass() ? amberColor() : mutedColor());
+        TextView pathLabel = text(path, 16, healthy && ProxyVpnService.wifiMatched() ? amberColor() : mutedColor());
         pathLabel.setPadding(0, dp(6), 0, dp(2));
         page.addView(pathLabel);
 
@@ -506,8 +517,7 @@ public final class MainActivity extends AppCompatActivity {
             if ("未連線".equals(latencyValue)) measureLatency(false);
             infoRow("節點延遲", "未連線".equals(latencyValue) ? "測試中…" : latencyValue, () -> measureLatency(true));
             verifiedLabel = infoRow("最近驗證", verifiedText(), this::checkNow);
-            muted(ProxyVpnService.wifiBypass() ? "此 Wi-Fi 已設為直連。離開後會恢復分流。"
-                    : "出口 IP 來自測試連線。各 App 依分流設定連線。");
+            muted("出口 IP 來自測試連線。各 App 依分流設定連線。");
         } else if (directPending) {
             infoRow("出口驗證", "點按重新檢查", this::checkNow);
             muted("系統網路已通過驗證，直連測試站尚未回應。VPN 會保留並自動重試。");
@@ -657,24 +667,145 @@ public final class MainActivity extends AppCompatActivity {
 
     private static String modeDescription(Routing.Mode mode) {
         switch (mode) {
-            case GLOBAL: return "除區域網路外，所有流量都走目前節點";
-            case DIRECT: return "允許的流量直接連線，App 禁止連線與 IP 限制保留";
-            default: return "依規則由上往下比對，符合的第一條決定走向";
+            case GLOBAL: return "預設使用目前節點";
+            case DIRECT: return "保留禁止連線與 IP 限制";
+            default: return "由上往下套用首條符合的規則";
         }
+    }
+
+    private boolean matchesDirectWifi(String ssid) {
+        // WifiManager may still know an SSID after the underlying network switched to mobile.
+        ProxyVpnService.State state = ProxyVpnService.state();
+        if (state == ProxyVpnService.State.RUNNING || state == ProxyVpnService.State.DIRECT_UNVERIFIED
+                || state == ProxyVpnService.State.RESTRICTED) return ProxyVpnService.wifiMatched();
+        return policy.matchesWifi(ssid);
+    }
+
+    private boolean wifiFirst() {
+        return policy.wifiPriority == WifiPriority.WIFI && matchesDirectWifi(SsidResolver.currentSsid(this));
+    }
+
+    private CharSequence choice(String title, String detail) {
+        android.text.SpannableString label = new android.text.SpannableString(title + "\n" + detail);
+        int start = title.length() + 1;
+        label.setSpan(new android.text.style.RelativeSizeSpan(.83f), start, label.length(), 0);
+        label.setSpan(new android.text.style.ForegroundColorSpan(mutedColor()), start, label.length(), 0);
+        return label;
     }
 
     private void chooseMode() {
         Routing.Mode[] modes = Routing.Mode.values();
-        String[] labels = new String[modes.length];
-        for (int i = 0; i < modes.length; i++) labels[i] = modes[i].label + "\n" + modeDescription(modes[i]);
-        dialog().setTitle("出站模式")
-                .setSingleChoiceItems(labels, routing.mode.ordinal(), (d, which) -> {
+        Map<String, String> names = ModeStore.list(this);
+        List<String> ids = new ArrayList<>(names.keySet());
+        String selected = ModeStore.selected(this);
+        boolean automatic = wifiFirst();
+        int saved = selected.isEmpty() ? routing.mode.ordinal() : modes.length + ids.indexOf(selected);
+        int wifi = modes.length + ids.size();
+        CharSequence[] labels = new CharSequence[wifi + 1];
+        for (int i = 0; i < modes.length; i++) labels[i] = choice(modes[i].label, modeDescription(modes[i]));
+        for (int i = 0; i < ids.size(); i++) labels[modes.length + i] = names.get(ids.get(i));
+        if (automatic) labels[saved] = choice(selected.isEmpty() ? routing.mode.label : names.get(selected), "離開 Wi-Fi 後使用");
+        labels[wifi] = choice(ModeStore.WIFI, "自動切換 · 點按設定");
+        AlertDialog.Builder menu = dialog().setTitle("出站模式")
+                .setSingleChoiceItems(labels, automatic ? wifi : saved, (d, which) -> {
                     d.dismiss();
-                    saveRouting(routing.withMode(modes[which]));
-                    AppLogger.log(this, "INFO", "出站模式=" + modes[which].name());
-                    if (screen == Screen.HOME) showHome(); else showRules();
+                    if (which == wifi) showSsids();
+                    else if (which < modes.length) switchMode("", modes[which], false);
+                    else switchMode(ids.get(which - modes.length), null, false);
                 })
-                .setNegativeButton("取消", null).show();
+                .setNeutralButton("新增模式", (d, i) -> addMode())
+                .setNegativeButton("取消", null);
+        if (!ids.isEmpty()) menu.setPositiveButton("管理", (d, i) -> manageModes(names, ids));
+        menu.show();
+    }
+
+    private void switchMode(String id, Routing.Mode builtin, boolean edit) {
+        try {
+            routing = ModeStore.select(this, id, builtin);
+            modeChanged(edit);
+        } catch (IllegalArgumentException error) {
+            toast(error.getMessage());
+        }
+    }
+
+    private void modeChanged(boolean edit) {
+        applyChange();
+        AppLogger.log(this, "INFO", "切換出站模式 · " + (ModeStore.selected(this).isEmpty() ? routing.mode.name() : "自訂"));
+        if (wifiFirst()) toast("已儲存，離開直連 Wi-Fi 後使用「" + ModeStore.label(this, routing) + "」");
+        refreshMode(edit);
+    }
+
+    private void refreshMode(boolean edit) {
+        if (edit || screen == Screen.RULES) showRules(); else showHome();
+    }
+
+    private void addMode() {
+        dialog().setTitle("新增模式").setItems(new CharSequence[]{
+                choice("複製目前規則", "複製規則和應用分流，獨立編輯"),
+                choice("僅代理指定 App", "可複選，其他 App 預設直連")
+        }, (d, i) -> {
+            if (i == 0) nameMode(null, "", null);
+            else pickRoutingApp(true);
+        }).setNegativeButton("取消", null).show();
+    }
+
+    // An existing ID means rename. A new mode starts from a copy or a selection of apps.
+    private void nameMode(String id, String initial, Map<String, String> apps) {
+        EditText input = field("模式名稱，例如日常模式", true);
+        input.setText(initial);
+        input.selectAll();
+        AlertDialog editor = dialog().setTitle(id == null ? "新增模式" : "重新命名")
+                .setView(padded(input)).setPositiveButton(id == null ? "建立並使用" : "儲存", null)
+                .setNegativeButton("取消", null).create();
+        editor.setOnShowListener(ignored -> editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String value = input.getText().toString();
+            try {
+                if (id == null) routing = ModeStore.create(this, value, apps);
+                else ModeStore.rename(this, id, value);
+            } catch (IllegalArgumentException error) {
+                input.setError(error.getMessage());
+                return;
+            }
+            editor.dismiss();
+            if (id == null) modeChanged(false); else refreshMode(false);
+        }));
+        editor.show();
+    }
+
+    private void manageModes(Map<String, String> names, List<String> ids) {
+        dialog().setTitle("管理自訂模式").setItems(names.values().toArray(new String[0]), (d, i) -> {
+            String id = ids.get(i);
+            String name = names.get(id);
+            dialog().setTitle(name).setItems(new String[]{"切換並編輯分流", "重新命名", "刪除模式"}, (actions, action) -> {
+                if (action == 0) switchMode(id, null, true);
+                else if (action == 1) nameMode(id, name, null);
+                else {
+                    boolean current = id.equals(ModeStore.selected(this));
+                    dialog().setTitle("刪除「" + name + "」？")
+                            .setMessage("會移除此模式的規則、版本記錄與應用分流。" + (current ? "將切回規則模式。" : ""))
+                            .setPositiveButton("刪除", (confirm, yes) -> {
+                                routing = ModeStore.delete(this, id);
+                                if (current) modeChanged(false); else refreshMode(false);
+                            }).setNegativeButton("取消", null).show();
+                }
+            }).setNegativeButton("取消", null).show();
+        }).setNegativeButton("取消", null).show();
+    }
+
+    private void wifiPriorityCard() {
+        page.addView(card(0, "規則優先順序", policy.wifiPriority.label + " · 指定 Wi-Fi",
+                CardStyle.PLAIN, () -> {
+            WifiPriority[] priorities = WifiPriority.values();
+            CharSequence[] labels = new CharSequence[priorities.length];
+            for (int i = 0; i < priorities.length; i++) labels[i] = choice(priorities[i].label, priorities[i].summary);
+            dialog().setTitle("連上指定 Wi-Fi 時")
+                    .setSingleChoiceItems(labels, policy.wifiPriority.ordinal(), (d, which) -> {
+                        d.dismiss();
+                        if (priorities[which] == policy.wifiPriority) return;
+                        savePolicy(policy.withWifiPriority(priorities[which]));
+                        if (screen == Screen.SSIDS) showSsids(); else showSettings();
+                    }).setNegativeButton("取消", null).show();
+        }));
     }
 
     private long lastRealTest;
@@ -992,9 +1123,13 @@ public final class MainActivity extends AppCompatActivity {
 
     private void confirmRemoveNode(int index, ProxyProfile profile) {
         int referenced = 0;
-        for (RouteRule rule : routing.rules) if (profile.id().equals(rule.nodeId())) referenced++;
+        for (String id : ModeStore.ids(this)) {
+            Routing saved = RoutingStore.load(this, id);
+            for (RouteRule rule : saved.rules) if (profile.id().equals(rule.nodeId())) referenced++;
+            if (RouteRule.nodeTarget(profile.id()).equals(saved.finalTarget)) referenced++;
+        }
         String message = "「" + profile.label + "」會從這支手機移除，無法復原。"
-                + (referenced > 0 ? "\n\n有 " + referenced + " 條規則指定此節點，刪除後會改走目前使用的節點。" : "");
+                + (referenced > 0 ? "\n\n各模式共有 " + referenced + " 條規則指定此節點，刪除後會改走目前使用的節點。" : "");
         dialog().setTitle("刪除節點？").setMessage(message)
                 .setPositiveButton("刪除", (d, w) -> {
                     try {
@@ -1172,6 +1307,9 @@ public final class MainActivity extends AppCompatActivity {
 
     private void showRules() {
         enter(Screen.RULES, "分流規則");
+        page.addView(card(0, ModeStore.label(this, routing) + " ▾",
+                wifiFirst() ? "目前 Wi-Fi 直連，離開後套用此模式" : "點按切換或新增模式",
+                CardStyle.PLAIN, this::chooseMode));
         List<ProxyProfile> profiles = ProxyProfileStore.load(this);
         Map<String, RuleSet> sets = ruleSetMap();
         page.addView(card(0, "應用分流", "已設定 " + AppRouteStore.count(this)
@@ -1180,11 +1318,8 @@ public final class MainActivity extends AppCompatActivity {
                 CardStyle.PLAIN, this::editExclusions));
 
         page.addView(card(R.drawable.ic_rules, "規則集", "已保存 " + sets.size() + " 個 · 管理與更新清單", CardStyle.PLAIN, this::showRuleSets));
-        if (routing.mode != Routing.Mode.RULE) {
-            page.addView(card(0, "目前是「" + routing.mode.label + "」", "下列規則只在規則模式生效，點一下切換",
-                    CardStyle.WARNING, this::chooseMode));
-        }
-        muted("應用分流與區網例外優先，其餘依序套用第一條符合的規則。");
+        if (routing.mode != Routing.Mode.RULE) muted("下列規則只在規則模式生效。");
+        else muted("區網與應用分流優先，其餘依序套用第一條符合的規則。指定 Wi-Fi 採用「" + policy.wifiPriority.label + "」。");
         LinearLayout actions = new LinearLayout(this);
         Button add = pillButton("新增規則", true);
         add.setOnClickListener(v -> editRule(-1, RouteRule.TARGET_PROXY));
@@ -1408,10 +1543,10 @@ public final class MainActivity extends AppCompatActivity {
             }
             AppRoute app = AppRouteStore.load(this, false).get(pkg);
             String ssid = SsidResolver.currentSsid(this);
-            boolean exception = !ssid.startsWith("<") && policy.directSsids.contains(ssid.trim());
+            boolean exception = matchesDirectWifi(ssid);
             ProxyRuleAdapter.Result result = ProxyRuleAdapter.dryRun(routing,
                     new ProxyRuleAdapter.Sample(d, address, pkg, destinationPort), RuleSetStore.loadEntries(this),
-                    app, exception);
+                    app, exception, policy.wifiPriority);
             input.dismiss();
             String title = result.rule == null ? "分流試算" : "符合第 " + (result.ruleIndex + 1) + " 條";
             String message = result.explanation + "\n去向：" + targetLabel(result.target, ProxyProfileStore.load(this));
@@ -1680,6 +1815,7 @@ public final class MainActivity extends AppCompatActivity {
 
     private void showAppRoutes() {
         enter(Screen.APPS, "應用分流");
+        muted("正在編輯「" + ModeStore.label(this, routing) + "」的應用分流");
         Map<String, AppRoute> saved = AppRouteStore.load(this, true);
         page.addView(card(0, "選擇 App", "搜尋名稱或套件名，分別設定連線方式與 IP 版本",
                 CardStyle.PRIMARY, this::pickRoutingApp));
@@ -1700,13 +1836,17 @@ public final class MainActivity extends AppCompatActivity {
                     () -> editAppRoute(pkg, label));
         }
         page.addView(sectionLabel("套用順序"));
-        muted("禁止連線與 IP 版本限制優先，包含區域網路及 Wi-Fi 例外。允許的區網和例外 Wi-Fi 流量維持直連。");
+        muted("禁止連線與 IP 限制優先，允許的區網流量直連。指定 Wi-Fi 採用「" + policy.wifiPriority.label + "」。");
         muted("本地直連仍由 VPN 處理。使用代理會走目前節點，全部直連模式下暫停代理。廣告過濾仍依設定生效。");
         page.addView(card(0, "不使用 VPN 的 App", "已排除 " + VpnExclusions.packages(this).size()
                 + " 個 · 略過 VPN、分流及過濾", CardStyle.PLAIN, this::editExclusions));
     }
 
     private void pickRoutingApp() {
+        pickRoutingApp(false);
+    }
+
+    private void pickRoutingApp(boolean creatingMode) {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         EditText query = field("搜尋 App 或套件名", true);
@@ -1715,8 +1855,25 @@ public final class MainActivity extends AppCompatActivity {
         body.addView(status);
         android.widget.ListView list = new android.widget.ListView(this);
         body.addView(list, new LinearLayout.LayoutParams(-1, dp(360), 1));
-        AlertDialog picker = dialog().setTitle("選擇 App").setView(padded(body))
-                .setNegativeButton("取消", null).show();
+        AlertDialog.Builder builder = dialog().setTitle(creatingMode ? "僅代理指定 App" : "選擇 App")
+                .setView(padded(body)).setNegativeButton("取消", null);
+        Map<String, String> chosen = new HashMap<>();
+        Map<String, String> chosenLabels = new HashMap<>();
+        if (creatingMode) {
+            list.setChoiceMode(android.widget.ListView.CHOICE_MODE_MULTIPLE);
+            builder.setPositiveButton("下一步", null);
+        }
+        AlertDialog picker = builder.show();
+        if (creatingMode) {
+            Button next = picker.getButton(AlertDialog.BUTTON_POSITIVE);
+            next.setEnabled(false);
+            next.setOnClickListener(v -> {
+                if (chosen.isEmpty()) return;
+                picker.dismiss();
+                String label = chosen.size() == 1 ? chosenLabels.values().iterator().next() : chosen.size() + " 個 App";
+                nameMode(null, "僅代理 " + label, chosen);
+            });
+        }
         PackageManager pm = getPackageManager();
         new Thread(() -> {
             List<String[]> installed = new ArrayList<>();
@@ -1736,8 +1893,14 @@ public final class MainActivity extends AppCompatActivity {
             runOnUiThread(() -> {
                 if (!picker.isShowing() || isDestroyed() || isFinishing()) return;
                 List<String[]> shown = new ArrayList<>();
-                ArrayAdapter<String> labels = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1);
+                ArrayAdapter<String> labels = new ArrayAdapter<>(this, creatingMode
+                        ? android.R.layout.simple_list_item_multiple_choice : android.R.layout.simple_list_item_1);
                 list.setAdapter(labels);
+                Runnable updateCount = () -> {
+                    String count = shown.isEmpty() ? "沒有符合的 App" : "有網路權限的 App（" + shown.size() + "）";
+                    status.setText(creatingMode ? "已選 " + chosen.size() + " 個 · " + count : count);
+                    if (creatingMode) picker.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(!chosen.isEmpty());
+                };
                 Runnable filter = () -> {
                     String term = query.getText().toString().trim().toLowerCase(Locale.ROOT);
                     shown.clear();
@@ -1750,7 +1913,13 @@ public final class MainActivity extends AppCompatActivity {
                         labels.add(app[1] + (app[2].isEmpty() ? "" : " · 系統") + "\n" + app[0]);
                     }
                     labels.notifyDataSetChanged();
-                    status.setText(shown.isEmpty() ? "沒有符合的 App" : "有網路權限的 App（" + shown.size() + "）");
+                    if (creatingMode) {
+                        list.clearChoices();
+                        for (int i = 0; i < shown.size(); i++) {
+                            if (chosen.containsKey(shown.get(i)[0])) list.setItemChecked(i, true);
+                        }
+                    }
+                    updateCount.run();
                     list.setSelection(0);
                 };
                 query.addTextChangedListener(new android.text.TextWatcher() {
@@ -1761,8 +1930,31 @@ public final class MainActivity extends AppCompatActivity {
                 filter.run();
                 list.setOnItemClickListener((parent, view, index, id) -> {
                     String[] app = shown.get(index);
-                    picker.dismiss();
-                    editAppRoute(app[0], app[1]);
+                    if (!creatingMode) {
+                        picker.dismiss();
+                        editAppRoute(app[0], app[1]);
+                        return;
+                    }
+                    String pkg = app[0];
+                    if (list.isItemChecked(index)) {
+                        String signer = VpnExclusions.identity(this, pkg);
+                        AppRoute old = AppRouteStore.read(this, pkg, signer);
+                        if (signer.isEmpty() || VpnExclusions.valid(this, pkg)
+                                || (old == null && AppRouteStore.contains(this, pkg))
+                                || (old != null && old.path == AppRoute.Path.BLOCK)) {
+                            list.setItemChecked(index, false);
+                            toast(signer.isEmpty() ? "無法單獨辨識這個 App"
+                                    : VpnExclusions.valid(this, pkg) ? "請先移除這個 App 的 VPN 排除"
+                                    : "請先在應用分流確認身分或解除禁止連線");
+                            return;
+                        }
+                        chosen.put(pkg, signer);
+                        chosenLabels.put(pkg, app[1]);
+                    } else {
+                        chosen.remove(pkg);
+                        chosenLabels.remove(pkg);
+                    }
+                    updateCount.run();
                 });
             });
         }, "app-route-picker").start();
@@ -1879,8 +2071,8 @@ public final class MainActivity extends AppCompatActivity {
                 .setView(form).setPositiveButton("下一步", null).setNegativeButton("取消", null).create();
         editor.setOnShowListener(x -> editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String pkg = input.getText().toString().trim();
-            if (AppRouteStore.contains(this, pkg)) {
-                input.setError("請先在應用分流中將這個 App 恢復預設");
+            if (AppRouteStore.inAnyMode(this, pkg)) {
+                input.setError("請先在各模式的應用分流中將這個 App 恢復預設");
                 return;
             }
             String identity = VpnExclusions.identity(this, pkg);
@@ -2027,6 +2219,10 @@ public final class MainActivity extends AppCompatActivity {
                     .setNegativeButton("取消", null).show();
         }));
         body.addView(card(0, "刪除規則集", "使用它的規則也會一併移除", CardStyle.DANGER, () -> {
+            if (ModeStore.otherRuleSets(this).contains(set.id)) {
+                toast("其他模式仍在使用這個規則集，請先移除相關規則");
+                return;
+            }
             detail.dismiss();
             dialog().setTitle("刪除「" + set.name + "」？")
                     .setPositiveButton("刪除", (d, w) -> {
@@ -2342,9 +2538,10 @@ public final class MainActivity extends AppCompatActivity {
     private void showSettings() {
         enter(Screen.SETTINGS, "設定");
         page.addView(sectionLabel("網路"));
-        page.addView(card(0, "在這些 Wi-Fi 全部直連", policy.directSsids.isEmpty()
-                ? "例如公司或家裡的網路；離開後自動恢復代理" : policy.directSsids.size() + " 個網路；離開後自動恢復代理",
+        page.addView(card(0, ModeStore.WIFI, policy.directSsids.isEmpty()
+                ? "指定自動直連的 Wi-Fi" : "已設定 " + policy.directSsids.size() + " 個網路",
                 CardStyle.PLAIN, this::showSsids));
+        wifiPriorityCard();
 
         page.addView(card(0, "App 內私人 DNS", policy.privateDns.isEmpty() ? "使用系統 DNS" : policy.privateDns,
                 CardStyle.PLAIN, this::editPrivateDns));
@@ -2383,6 +2580,7 @@ public final class MainActivity extends AppCompatActivity {
         page.addView(card(0, "名稱：" + deviceName(), "掃碼轉移時顯示給另一支手機", CardStyle.PLAIN, this::editDeviceName));
 
         page.addView(sectionLabel("App 設定檔"));
+        muted("匯出目前模式的規則及共用設定。模式名稱、其他模式與應用分流只保存在本機。");
         page.addView(card(0, "匯入設定", "掃描另一支手機、文件、JSON、瀏覽器／網址", CardStyle.PLAIN, this::importConfigMenu));
         page.addView(card(0, "導出設定", "傳到另一支手機、加密設定檔、JSON；需要驗證本人", CardStyle.PLAIN, this::exportConfigMenu));
         page.addView(card(0, "導出全部節點（明文）", "只含節點；需要驗證本人", CardStyle.PLAIN,
@@ -2455,8 +2653,10 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void showSsids() {
-        enter(Screen.SSIDS, "Wi-Fi 例外");
-        muted("VPN 保持開啟：連上這些 Wi-Fi 時允許的流量自動直連，關掉 Wi-Fi 或換到其他網路就自動恢復代理，不用手動切換。名稱需完全一致（區分大小寫），且需要位置權限才能讀取 Wi-Fi 名稱。");
+        enter(Screen.SSIDS, ModeStore.WIFI);
+        wifiPriorityCard();
+        muted(policy.wifiPriority.detail + "。禁止連線與 IP 限制維持優先。");
+        muted("VPN 保持開啟。離開指定 Wi-Fi 後使用「" + ModeStore.label(this, routing) + "」。名稱需完全一致，讀取 Wi-Fi 名稱需要位置權限。");
         String current = SsidResolver.currentSsid(this);
         if (!current.startsWith("<")) {
             page.addView(card(0, "加入目前的 Wi-Fi", current, CardStyle.PRIMARY, () -> addSsid(current)));
@@ -2466,13 +2666,13 @@ public final class MainActivity extends AppCompatActivity {
         }
         page.addView(card(0, "手動輸入 Wi-Fi 名稱", null, CardStyle.TONAL, () -> {
             EditText input = field("Wi-Fi 名稱（SSID）", true);
-            dialog().setTitle("新增 Wi-Fi 例外").setView(padded(input))
+            dialog().setTitle("新增直連 Wi-Fi").setView(padded(input))
                     .setPositiveButton("新增", (d, w) -> addSsid(input.getText().toString()))
                     .setNegativeButton("取消", null).show();
         }));
         if (!policy.directSsids.isEmpty()) page.addView(sectionLabel("已設定"));
         for (String ssid : policy.directSsids) {
-            listRow(ssid, "不使用代理", null, textColor(), () ->
+            listRow(ssid, policy.wifiPriority.label, null, textColor(), () ->
                     dialog().setTitle("移除「" + ssid + "」？")
                             .setPositiveButton("移除", (d, w) -> {
                                 LinkedHashSet<String> ssids = new LinkedHashSet<>(policy.directSsids);
@@ -2500,7 +2700,7 @@ public final class MainActivity extends AppCompatActivity {
         dialog().setTitle("廣告過濾範圍")
                 .setSingleChoiceItems(labels, policy.adScope.ordinal(), (d, which) -> {
                     savePolicy(new Policy(policy.mode, policy.directSsids, policy.directDomains,
-                            policy.proxyDomains, policy.blockedDomains, policy.privateDns, scopes[which]));
+                            policy.proxyDomains, policy.blockedDomains, policy.privateDns, scopes[which], policy.wifiPriority));
                     d.dismiss();
                     showSettings();
                 }).setNegativeButton("取消", null).show();
@@ -2508,12 +2708,12 @@ public final class MainActivity extends AppCompatActivity {
 
     private Policy withSsids(LinkedHashSet<String> ssids) {
         return new Policy(policy.mode, ssids, policy.directDomains, policy.proxyDomains,
-                policy.blockedDomains, policy.privateDns, policy.adScope);
+                policy.blockedDomains, policy.privateDns, policy.adScope, policy.wifiPriority);
     }
 
     private Policy withBlocked(LinkedHashSet<String> blocked) {
         return new Policy(policy.mode, policy.directSsids, policy.directDomains,
-                policy.proxyDomains, blocked, policy.privateDns, policy.adScope);
+                policy.proxyDomains, blocked, policy.privateDns, policy.adScope, policy.wifiPriority);
     }
 
     private void editPrivateDns() {
@@ -2532,7 +2732,7 @@ public final class MainActivity extends AppCompatActivity {
                 return;
             }
             savePolicy(new Policy(policy.mode, policy.directSsids, policy.directDomains,
-                    policy.proxyDomains, policy.blockedDomains, value, policy.adScope));
+                    policy.proxyDomains, policy.blockedDomains, value, policy.adScope, policy.wifiPriority));
             AppLogger.log(this, "INFO", value.isEmpty() ? "私人 DNS 已停用" : "私人 DNS 已更新");
             d.dismiss();
             showSettings();
@@ -2979,9 +3179,9 @@ public final class MainActivity extends AppCompatActivity {
                 + summary.blocked + (summary.privateDns ? " · 含私人 DNS" : "") + " · " + summary.mode, 14, mutedColor()));
         block.addView(text("來源：" + source, 12, mutedColor()));
         page.addView(block);
-        page.addView(card(0, "取代這支手機的全部設定", "和來源完全相同；目前的節點與規則會被移除", CardStyle.PRIMARY, () ->
-                dialog().setTitle("取代全部設定？")
-                        .setMessage("這支手機目前的節點、規則、規則集與設定都會被取代，無法復原。")
+        page.addView(card(0, "取代目前規則與共用設定", "其他模式的規則和本機應用分流會保留", CardStyle.PRIMARY, () ->
+                dialog().setTitle("取代目前規則與共用設定？")
+                        .setMessage("這會取代目前模式的規則。節點、規則集與網路設定由所有模式共用，變更會影響其他模式。")
                         .setPositiveButton("取代", (d, w) -> applyTransfer(root, true))
                         .setNegativeButton("取消", null).show()));
         page.addView(card(0, "合併到現有設定", "只加入這裡沒有的節點、規則與規則集；保留目前的模式與 DNS",
