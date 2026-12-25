@@ -211,7 +211,15 @@ final class LibboxPlatform implements PlatformInterface {
     @Override public void clearDNSCache() {}
     @Override public synchronized void startDefaultInterfaceMonitor(InterfaceUpdateListener listener) {
         interfaceListener = listener;
-        if (connectivity == null || networkCallback != null) return;
+        if (connectivity == null) return;
+        if (networkCallback != null) {
+            // A hot reload installs a new Go listener on the existing Android callback.
+            // Android will not resend an unchanged physical interface on its own.
+            Network active = defaultNetwork;
+            LinkProperties link = lastLink;
+            if (!blocked && active != null && link != null) notifyInterface(active, link);
+            return;
+        }
         networkThread = new HandlerThread("chris-proxy-network-monitor");
         networkThread.start();
         networkHandler = new Handler(networkThread.getLooper());
@@ -219,8 +227,8 @@ final class LibboxPlatform implements PlatformInterface {
         networkCallback = new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network network) {
                 if (networkCallback != this || network.equals(defaultNetwork)) return;
-                defaultNetwork = network;
                 lastLink = null;
+                defaultNetwork = network;
                 blocked = wifi = validated = false;
                 networkChanged();
             }
@@ -243,6 +251,8 @@ final class LibboxPlatform implements PlatformInterface {
             @Override public void onBlockedStatusChanged(Network network, boolean value) {
                 if (networkCallback != this || !network.equals(defaultNetwork) || blocked == value) return;
                 blocked = value;
+                LinkProperties link = lastLink;
+                if (!value && link != null) notifyInterface(network, link);
                 networkChanged();
             }
             @Override public void onLost(Network network) {
@@ -310,7 +320,7 @@ final class LibboxPlatform implements PlatformInterface {
             NetworkInterface systemInterface = NetworkInterface.getByName(name);
             if (systemInterface == null) return;
             InterfaceUpdateListener current = interfaceListener;
-            if (current != null) {
+            if (current != null && network.equals(defaultNetwork) && !blocked) {
                 current.updateDefaultInterface(name, systemInterface.getIndex(), false, false);
                 AppLogger.log(service, "INFO", "底層網路已更新=" + name);
             }
