@@ -20,6 +20,10 @@ final class LinkHealth {
     }
 
     Action accept(long ticket, Result result, boolean direct, boolean validated) {
+        return accept(ticket, result, direct, validated, false);
+    }
+
+    Action accept(long ticket, Result result, boolean direct, boolean validated, boolean directFallback) {
         if (ticket != epoch) return Action.STALE;
         ++epoch; // a timeout and a late completion must never both count
         if (result == Result.ONLINE) {
@@ -36,6 +40,9 @@ final class LinkHealth {
         localFailures = result == Result.LOCAL_FAILURE ? localFailures + 1 : 0;
         if (localFailures >= 3) return Action.REBUILD;
         if (failures == 1) return Action.CONFIRM;
+        // A remote proxy timeout must not reset the sockets of unrelated direct apps.
+        // Local inlet failures and physical link changes retain their own recovery paths.
+        if (directFallback && !direct && result == Result.UNREACHABLE) return Action.BACK_OFF;
         // An outage at the node or a test provider cannot justify dropping the VPN.
         if (failures == 2 || failures == 4 || failures % 6 == 0) return Action.RESET_NETWORK;
         return Action.BACK_OFF;

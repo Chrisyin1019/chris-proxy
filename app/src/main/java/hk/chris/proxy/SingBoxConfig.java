@@ -7,6 +7,7 @@ import org.json.JSONObject;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -72,8 +73,9 @@ final class SingBoxConfig {
             root.put("outbounds", outbounds);
             if (endpoints.length() > 0) root.put("endpoints", endpoints);
 
-            root.put("route", route(policy, routing, nodeIds, ruleSets, apps));
-            root.put("dns", splitDns(policy, routing, nodeIds, ruleSets, apps));
+            CompiledRules compiled = new CompiledRules(policy, routing, nodeIds, ruleSets, apps);
+            root.put("route", route(policy, routing, nodeIds, compiled));
+            root.put("dns", splitDns(policy, routing, nodeIds, compiled));
             return root.toString();
         } catch (JSONException e) {
             throw new IllegalStateException("無法產生 sing-box 設定", e);
@@ -120,13 +122,48 @@ final class SingBoxConfig {
         return "node-" + id;
     }
 
+    // Keep signed overrides device-local. Once verified they are ordinary package rules.
+    // Both DNS and connections walk this same list. The boundary preserves Wi-Fi priority.
+    private static final class CompiledRules {
+        final AppMatchers apps;
+        final List<JSONObject> entries = new ArrayList<>();
+        final int appEnd;
+        final boolean packagesOnly;
+
+        CompiledRules(Policy policy, Routing routing, Set<String> nodeIds,
+                      Map<String, RuleListParser.Parsed> ruleSets, AppMatchers apps) throws JSONException {
+            this.apps = apps;
+            if (apps.direct.length() != 0) entries.add(packageRule(apps.direct, RouteRule.TARGET_DIRECT, nodeIds));
+            if (apps.proxy.length() != 0 && (routing.mode == Routing.Mode.RULE || explicitGlobalApps(policy, routing))) {
+                entries.add(packageRule(apps.proxy, RouteRule.TARGET_PROXY, nodeIds));
+            }
+            appEnd = entries.size();
+            boolean onlyPackages = routing.mode == Routing.Mode.RULE;
+            if (routing.mode == Routing.Mode.RULE) {
+                for (RouteRule r : ProxyRuleAdapter.enabledRules(routing)) {
+                    JSONObject entry = rule(r, nodeIds, ruleSets);
+                    if (entry == null) continue;
+                    entries.add(entry);
+                    if (r.match != RouteRule.Match.PACKAGE) onlyPackages = false;
+                }
+            }
+            packagesOnly = onlyPackages && !entries.isEmpty();
+        }
+    }
+
     private static JSONObject route(Policy policy, Routing routing, Set<String> nodeIds,
-                                    Map<String, RuleListParser.Parsed> ruleSets, AppMatchers apps) throws JSONException {
+                                    CompiledRules compiled) throws JSONException {
+        AppMatchers apps = compiled.apps;
         JSONArray rules = new JSONArray();
         apps.rejectBlocked(rules);
-        // Sniff first so domain rules also match connections made to raw IPs.
-        rules.put(new JSONObject().put("action", "sniff"));
-        rules.put(new JSONObject().put("protocol", "dns").put("action", "hijack-dns"));
+        if (compiled.packagesOnly && (policy.adScope == Policy.AdScope.OFF || policy.blockedDomains.isEmpty())) {
+            // Package matches need no payload. Route browser TCP/QUIC immediately and
+            // intercept both TCP and UDP DNS before the VPN resolver can match LAN.
+            rules.put(new JSONObject().put("port", 53).put("action", "hijack-dns"));
+        } else {
+            rules.put(new JSONObject().put("action", "sniff"));
+            rules.put(new JSONObject().put("protocol", "dns").put("action", "hijack-dns"));
+        }
         apps.restrictFamilies(rules, false);
         // LAN, router admin pages and printers never leave through a proxy.
         rules.put(new JSONObject().put("ip_is_private", true).put("action", "route").put("outbound", DIRECT));
@@ -145,16 +182,21 @@ final class SingBoxConfig {
         if (routing.mode != Routing.Mode.DIRECT && policy.adScope == Policy.AdScope.STANDARD) {
             addBlocklist(rules, policy);
         }
-        if (apps.direct.length() > 0) {
-            rules.put(AppMatchers.match(apps.direct).put("action", "route").put("outbound", DIRECT));
-        }
-        if ((routing.mode == Routing.Mode.RULE || explicitGlobalApps(policy, routing)) && apps.proxy.length() > 0) {
-            if (filterProxyRules) {
-                rules.put(AppMatchers.match(apps.proxy).put("rule_set", "ad-domains").put("action", "reject"));
+        for (int i = 0; i <= compiled.entries.size(); i++) {
+            if (i == compiled.appEnd) addWifi(rules, policy, routing, WifiPriority.APPS, null);
+            if (i == compiled.entries.size()) break;
+            JSONObject entry = compiled.entries.get(i);
+            if (filterProxyRules && entry.has("outbound") && !DIRECT.equals(entry.getString("outbound"))) {
+                JSONObject matcher = new JSONObject(entry.toString());
+                matcher.remove("action");
+                matcher.remove("outbound");
+                rules.put(new JSONObject().put("type", "logical").put("mode", "and")
+                        .put("rules", new JSONArray().put(matcher)
+                                .put(new JSONObject().put("rule_set", "ad-domains")))
+                        .put("action", "reject"));
             }
-            rules.put(AppMatchers.match(apps.proxy).put("action", "route").put("outbound", PROXY));
+            rules.put(entry);
         }
-        addWifi(rules, policy, routing, WifiPriority.APPS, null);
         switch (routing.mode) {
             case DIRECT:
                 finalOutbound = DIRECT;
@@ -164,20 +206,6 @@ final class SingBoxConfig {
                 finalOutbound = PROXY;
                 break;
             default:
-                for (RouteRule rule : ProxyRuleAdapter.enabledRules(routing)) {
-                    JSONObject json = rule(rule, nodeIds, ruleSets);
-                    if (json == null) continue;
-                    if (filterProxyRules && json.has("outbound") && !DIRECT.equals(json.getString("outbound"))) {
-                        JSONObject matcher = new JSONObject(json.toString());
-                        matcher.remove("action");
-                        matcher.remove("outbound");
-                        rules.put(new JSONObject().put("type", "logical").put("mode", "and")
-                                .put("rules", new JSONArray().put(matcher)
-                                        .put(new JSONObject().put("rule_set", "ad-domains")))
-                                .put("action", "reject"));
-                    }
-                    rules.put(json);
-                }
                 addWifi(rules, policy, routing, WifiPriority.RULES, null);
                 finalOutbound = outboundFor(routing.finalTarget, nodeIds);
                 if (filterProxyRules && finalOutbound != null && !DIRECT.equals(finalOutbound)) {
@@ -239,7 +267,7 @@ final class SingBoxConfig {
             case DOMAIN_SUFFIX: json.put("domain_suffix", new JSONArray().put(rule.value)); break;
             case DOMAIN_KEYWORD: json.put("domain_keyword", new JSONArray().put(rule.value)); break;
             case IP_CIDR: json.put("ip_cidr", new JSONArray().put(rule.value)); break;
-            case PACKAGE: json.put("package_name", new JSONArray().put(rule.value)); break;
+            case PACKAGE: return packageRule(new JSONArray().put(rule.value), rule.target, nodeIds);
             case PORT: {
                 JSONArray ports = new JSONArray();
                 JSONArray ranges = new JSONArray();
@@ -253,7 +281,15 @@ final class SingBoxConfig {
             }
             default: throw new IllegalArgumentException("未支援的規則類型");
         }
-        String outbound = outboundFor(rule.target, nodeIds);
+        return routeTo(json, rule.target, nodeIds);
+    }
+
+    private static JSONObject packageRule(JSONArray packages, String target, Set<String> nodeIds) throws JSONException {
+        return routeTo(AppMatchers.match(packages), target, nodeIds);
+    }
+
+    private static JSONObject routeTo(JSONObject json, String target, Set<String> nodeIds) throws JSONException {
+        String outbound = outboundFor(target, nodeIds);
         if (outbound == null) return json.put("action", "reject");
         return json.put("action", "route").put("outbound", outbound);
     }
@@ -279,11 +315,13 @@ final class SingBoxConfig {
      */
     static JSONObject splitDns(Policy policy, Routing routing, Set<String> nodeIds,
                                Map<String, RuleListParser.Parsed> ruleSets) throws JSONException {
-        return splitDns(policy, routing, nodeIds, ruleSets, new AppMatchers(java.util.Collections.emptyMap()));
+        return splitDns(policy, routing, nodeIds,
+                new CompiledRules(policy, routing, nodeIds, ruleSets, new AppMatchers(java.util.Collections.emptyMap())));
     }
 
     private static JSONObject splitDns(Policy policy, Routing routing, Set<String> nodeIds,
-                                       Map<String, RuleListParser.Parsed> ruleSets, AppMatchers apps) throws JSONException {
+                                       CompiledRules compiled) throws JSONException {
+        AppMatchers apps = compiled.apps;
         JSONObject dns = dns(policy.privateDns);
         String directServer = dns.getString("final");
         JSONArray rules = new JSONArray();
@@ -296,24 +334,20 @@ final class SingBoxConfig {
         JSONArray servers = dns.getJSONArray("servers");
         LinkedHashSet<String> remotes = new LinkedHashSet<>();
         addWifi(rules, policy, routing, WifiPriority.WIFI, directServer);
-        if (apps.direct.length() > 0) {
-            rules.put(AppMatchers.match(apps.direct).put("action", "route").put("server", directServer));
-        }
-        if ((routing.mode == Routing.Mode.RULE || explicitGlobalApps(policy, routing)) && apps.proxy.length() > 0) {
-            rules.put(AppMatchers.match(apps.proxy).put("action", "route").put("server", remoteFor(PROXY, remotes)));
-        }
-        addWifi(rules, policy, routing, WifiPriority.APPS, directServer);
-        if (routing.mode == Routing.Mode.RULE) {
-            for (RouteRule rule : ProxyRuleAdapter.enabledRules(routing)) {
-                if (RouteRule.TARGET_BLOCK.equals(rule.target)) continue;
-                JSONObject matcher = rule(rule, nodeIds, ruleSets);
-                if (matcher == null) continue;
-                String outbound = matcher.optString("outbound", "");
-                for (String key : new String[]{"action", "outbound", "ip_cidr", "port", "port_range"}) matcher.remove(key);
-                if (matcher.length() == 0) continue;
-                String server = DIRECT.equals(outbound) ? directServer : remoteFor(outbound, remotes);
-                rules.put(matcher.put("action", "route").put("server", server));
+        for (int i = 0; i <= compiled.entries.size(); i++) {
+            if (i == compiled.appEnd) addWifi(rules, policy, routing, WifiPriority.APPS, directServer);
+            if (i == compiled.entries.size()) break;
+            JSONObject entry = compiled.entries.get(i);
+            if (!entry.has("outbound")) continue;
+            // Never mutate the connection rule and never turn an IP/port match into catch-all DNS.
+            JSONObject matcher = new JSONObject();
+            for (String key : new String[]{"package_name", "domain", "domain_suffix", "domain_keyword"}) {
+                if (entry.has(key)) matcher.put(key, entry.get(key));
             }
+            if (matcher.length() == 0) continue;
+            String outbound = entry.getString("outbound");
+            String server = DIRECT.equals(outbound) ? directServer : remoteFor(outbound, remotes);
+            rules.put(matcher.put("action", "route").put("server", server));
         }
         addWifi(rules, policy, routing, WifiPriority.RULES, directServer);
         String finalOutbound = routing.mode == Routing.Mode.GLOBAL ? PROXY : outboundFor(routing.finalTarget, nodeIds);

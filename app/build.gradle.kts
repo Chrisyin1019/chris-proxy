@@ -27,8 +27,8 @@ android {
         minSdk = 26
         targetSdk = 36
         buildConfigField("String", "UPDATE_MIRROR_ROOT", quotedUpdateUrl(mirrorRoot))
-        versionCode = 32
-        versionName = "1.5.4"
+        versionCode = 33
+        versionName = "1.5.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             // Target device is GrapheneOS on Pixel/ARM64. Avoid shipping

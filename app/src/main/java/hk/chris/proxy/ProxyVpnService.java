@@ -474,7 +474,7 @@ public final class ProxyVpnService extends VpnService {
             return;
         }
         boolean direct = plan.isDirect(wifiMatched);
-        LinkHealth.Action action = link.accept(ticket, result, direct, current.validatedNetwork());
+        LinkHealth.Action action = link.accept(ticket, result, direct, current.validatedNetwork(), plan.directFallback);
         if (action == LinkHealth.Action.HEALTHY) {
             verifiedAt = SystemClock.elapsedRealtime();
             publish(State.RUNNING, "");
@@ -490,7 +490,8 @@ public final class ProxyVpnService extends VpnService {
         } else if (action == LinkHealth.Action.REBUILD) {
             recoverIfCurrent(generation, "本機核心連續無回應");
         } else if (action != LinkHealth.Action.STALE) {
-            String why = result == LinkHealth.Result.LOCAL_FAILURE ? "核心入口未回應" : "出口 HTTPS 驗證失敗";
+            String why = result == LinkHealth.Result.LOCAL_FAILURE ? "核心入口未回應"
+                    : plan.directFallback && !direct ? "代理出口驗證失敗，直連規則維持生效" : "出口 HTTPS 驗證失敗";
             publish(State.DEGRADED, why);
             if (action == LinkHealth.Action.RESET_NETWORK) refreshCore(generation, true);
             else scheduleProbe(link.delay());

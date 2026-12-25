@@ -30,6 +30,24 @@ public final class ProxyHealthDeviceTest {
         }
     }
 
+    @Test public void goAcceptsSharedPackageRulesWithEachAdScope() throws Exception {
+        LibboxRuntime.ensureSetup(ApplicationProvider.getApplicationContext());
+        ProxyProfile node = ProxyProfileParser.parse("hy2://demo@node.example:443#Test");
+        String pkg = "example.selected";
+        RouteRule rule = new RouteRule(RouteRule.Match.PACKAGE, pkg, RouteRule.TARGET_PROXY);
+        AppRoute app = new AppRoute(AppRoute.Path.PROXY, AppRoute.Family.BOTH);
+        for (Policy.AdScope scope : Policy.AdScope.values()) {
+            Policy policy = new Policy(null, null, null, null, Collections.singleton("ads.example"), "", scope);
+            String manual = SingBoxConfig.build(Collections.singletonList(node), node, policy,
+                    Routing.defaults().withRules(Collections.singletonList(rule)), Collections.emptyMap(),
+                    Collections.emptyMap());
+            String selected = SingBoxConfig.build(Collections.singletonList(node), node, policy,
+                    Routing.defaults(), Collections.emptyMap(), Collections.singletonMap(pkg, app));
+            org.junit.Assert.assertEquals(manual, selected);
+            Libbox.checkConfig(selected);
+        }
+    }
+
     @Test public void tabsStayVisibleAndSelectionSurvivesRecreation() {
         try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
             for (int id : new int[]{R.id.tab_nodes, R.id.tab_rules, R.id.tab_logs, R.id.tab_settings, R.id.tab_home}) {

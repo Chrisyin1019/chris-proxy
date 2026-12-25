@@ -106,9 +106,12 @@ public class AppRouteTest {
         assertTrue(rules.getJSONObject(3).has("wifi_ssid"));
         assertEquals("direct", rules.getJSONObject(4).getString("outbound"));
         assertEquals(2, rules.getJSONObject(4).getJSONArray("package_name").length());
-        assertEquals("ad-domains", rules.getJSONObject(5).getString("rule_set"));
-        assertEquals("reject", rules.getJSONObject(5).getString("action"));
-        assertEquals("com.example.video", rules.getJSONObject(5).getJSONArray("package_name").getString(0));
+        JSONObject guard = rules.getJSONObject(5);
+        assertEquals("reject", guard.getString("action"));
+        assertEquals("and", guard.getString("mode"));
+        JSONArray conditions = guard.getJSONArray("rules");
+        assertEquals("com.example.video", conditions.getJSONObject(0).getJSONArray("package_name").getString(0));
+        assertEquals("ad-domains", conditions.getJSONObject(1).getString("rule_set"));
         assertEquals("proxy", rules.getJSONObject(6).getString("outbound"));
         JSONArray dns = root.getJSONObject("dns").getJSONArray("rules");
         assertTrue(dns.getJSONObject(0).has("wifi_ssid"));

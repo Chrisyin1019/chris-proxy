@@ -17,14 +17,16 @@ final class ProbePlan {
     final String password;
     final String target;
     final String wifiTarget;
+    final boolean directFallback;
     final Set<String> directSsids;
 
     ProbePlan(int port, String user, String password, String target, Set<String> directSsids) {
-        this(port, user, password, target, directSsids, SingBoxConfig.DIRECT);
+        this(port, user, password, target, directSsids, SingBoxConfig.DIRECT, false);
     }
 
     private ProbePlan(int port, String user, String password, String target, Set<String> directSsids,
-                      String wifiTarget) {
+                      String wifiTarget, boolean directFallback) {
+        this.directFallback = directFallback;
         this.wifiTarget = wifiTarget;
         this.port = port;
         this.user = user;
@@ -53,19 +55,21 @@ final class ProbePlan {
     static ProbePlan fromRoute(int port, String user, String password, JSONObject route, Routing routing,
                                Policy policy) throws JSONException {
         String normal = target(route, routing);
+        boolean directFallback = routing.mode == Routing.Mode.RULE
+                && RouteRule.TARGET_DIRECT.equals(routing.finalTarget);
         JSONArray rules = route.getJSONArray("rules");
         String wifi = SingBoxConfig.DIRECT;
         for (int i = 0; i < rules.length(); i++) {
             JSONObject rule = rules.getJSONObject(i);
             if (rule.has("wifi_ssid")) {
-                return new ProbePlan(port, user, password, normal, policy.directSsids, wifi);
+                return new ProbePlan(port, user, password, normal, policy.directSsids, wifi, directFallback);
             }
             String out = rule.optString("outbound");
             if (SingBoxConfig.PROXY.equals(out) || (SingBoxConfig.DIRECT.equals(wifi) && out.startsWith("node-"))) {
                 wifi = out;
             }
         }
-        return new ProbePlan(port, user, password, normal, Collections.emptySet());
+        return new ProbePlan(port, user, password, normal, Collections.emptySet(), SingBoxConfig.DIRECT, directFallback);
     }
 
     String outbound(boolean wifi) { return wifi ? wifiTarget : target; }
