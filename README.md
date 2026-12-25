@@ -6,13 +6,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.3/Chris-Proxy-1.5.3-arm64.apk"><strong>↓ 下載 1.5.3 正式版 APK</strong></a>　·　
-  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/tag/v1.5.3">發行說明</a>　·　
-  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.3/SHA256SUMS">SHA-256</a>
+  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.4/Chris-Proxy-1.5.4-arm64.apk"><strong>↓ 下載 1.5.4 正式版 APK</strong></a>　·　
+  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/tag/v1.5.4">發行說明</a>　·　
+  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.4/SHA256SUMS">SHA-256</a>
   <br>Android 8.0 以上　／　ARM64　／　GPL-3.0-or-later
 </p>
 
 > **已使用雙站版？** 請從原下載站更新，以保留雙站更新功能。上方 APK 使用 GitHub Releases，覆蓋安裝會切換更新來源。
+
+**1.5.4** 修正連線中切換到「僅代理指定 App」後可能斷網的問題。現有模式可繼續使用，無須更改系統 VPN 封鎖設定。
 
 ## 操作截圖
 
