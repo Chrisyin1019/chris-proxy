@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.2/Chris-Proxy-1.5.2-arm64.apk"><strong>↓ 下載 1.5.2 正式版 APK</strong></a>　·　
-  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/tag/v1.5.2">發行說明</a>　·　
-  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.2/SHA256SUMS">SHA-256</a>
+  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.3/Chris-Proxy-1.5.3-arm64.apk"><strong>↓ 下載 1.5.3 正式版 APK</strong></a>　·　
+  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/tag/v1.5.3">發行說明</a>　·　
+  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.3/SHA256SUMS">SHA-256</a>
   <br>Android 8.0 以上　／　ARM64　／　GPL-3.0-or-later
 </p>
 
@@ -43,7 +43,18 @@
 
 在 **設定 → 規則優先順序** 選擇 Wi-Fi 直連、應用分流或規則優先。預設連到指定 Wi-Fi 時維持直連，離開才啟用剛選的模式。[自訂模式說明](docs/GUIDE.md#自訂模式) · [優先順序對照表](docs/GUIDE.md#wi-fi-直連)
 
-## 1.5.2 如何判斷直連
+<details>
+<summary>查看 1.5.3 模式選單和 Wi-Fi 優先順序</summary>
+
+| 離開指定 Wi-Fi 後使用所選模式 | 設定分流優先順序 |
+| :---: | :---: |
+| ![模式選單](docs/screenshots/modes-153.png) | ![規則優先順序](docs/screenshots/priority-153.png) |
+
+以上為 Android 介面模擬預覽，使用示範設定。
+
+</details>
+
+## 如何判斷直連
 
 | 首頁狀態 | 代表什麼 |
 | --- | --- |
