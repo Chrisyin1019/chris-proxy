@@ -6,15 +6,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.5/Chris-Proxy-1.5.5-arm64.apk"><strong>↓ 下載 1.5.5 正式版 APK</strong></a>　·　
-  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/tag/v1.5.5">發行說明</a>　·　
-  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.5/SHA256SUMS">SHA-256</a>
+  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.6/Chris-Proxy-1.5.6-arm64.apk"><strong>↓ 下載 1.5.6 正式版 APK</strong></a>　·　
+  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/tag/v1.5.6">發行說明</a>　·　
+  <a href="https://github.com/Chrisyin1019/chris-proxy/releases/download/v1.5.6/SHA256SUMS">SHA-256</a>
   <br>Android 8.0 以上　／　ARM64　／　GPL-3.0-or-later
 </p>
 
 > **已使用雙站版？** 請從原下載站更新，以保留雙站更新功能。上方 APK 使用 GitHub Releases，覆蓋安裝會切換更新來源。
 
-**1.5.5** 「僅代理指定 App」沿用一般規則的應用分流與 DNS。未勾選的 App 預設直連，代理出口驗證失敗時保留現有的直連連線。
+**1.5.6** 切換模式、Wi-Fi 或行動數據卡時會重新整理 DNS，減少舊位址殘留。可到「記錄 → DNS 診斷」查看解析來源、分流和異常回覆。
 
 ## 操作截圖
 
