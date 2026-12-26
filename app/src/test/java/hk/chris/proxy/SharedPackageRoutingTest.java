@@ -54,7 +54,8 @@ public final class SharedPackageRoutingTest {
         assertEquals("direct", route.getJSONObject(1).getString("outbound"));
         assertEquals("proxy", route.getJSONObject(2).getString("outbound"));
         JSONArray dns = config.getJSONObject("dns").getJSONArray("rules");
-        assertEquals(1, dns.length());
+        assertEquals(2, dns.length());
+        assertEquals("local", dns.getJSONObject(1).getString("server"));
         assertEquals("remote-proxy", dns.getJSONObject(0).getString("server"));
         for (JSONObject match : Arrays.asList(route.getJSONObject(2), dns.getJSONObject(0))) {
             JSONArray packages = match.getJSONArray("package_name");

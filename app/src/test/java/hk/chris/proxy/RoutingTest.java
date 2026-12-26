@@ -351,7 +351,8 @@ public class RoutingTest {
         JSONObject dns = new JSONObject(SingBoxConfig.build(Arrays.asList(NODE_A, NODE_B), NODE_A, policy(),
                 new Routing(Routing.Mode.RULE, rules, RouteRule.nodeTarget(NODE_A.id())))).getJSONObject("dns");
         JSONArray dnsRules = dns.getJSONArray("rules");
-        assertEquals(2, dnsRules.length());
+        assertEquals(3, dnsRules.length());
+        assertEquals(dns.getString("final"), dnsRules.getJSONObject(2).getString("server"));
         assertEquals("local", dnsRules.getJSONObject(0).getString("server"));
         assertEquals("remote-node-" + NODE_B.id(), dnsRules.getJSONObject(1).getString("server"));
         assertEquals("remote-node-" + NODE_A.id(), dns.getString("final"));

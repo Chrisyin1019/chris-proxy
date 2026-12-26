@@ -185,6 +185,7 @@ final class LibboxPlatform implements PlatformInterface {
     }
 
     void closeTun() {
+        renewDns("VPN 介面已關閉");
         closeTunDescriptor();
         stopNetworkMonitor();
     }
@@ -208,7 +209,53 @@ final class LibboxPlatform implements PlatformInterface {
     @Override public boolean usePlatformShell() { return false; }
     @Override public String tailscaleHostname() { return ""; }
     @Override public void registerMyInterface(String name) {}
-    @Override public void clearDNSCache() {}
+    private volatile DnsSession dns = new DnsSession();
+    private volatile java.util.Set<String> filtered = Collections.emptySet();
+
+    // In-flight callbacks hold their old session. They cannot populate the new
+    // cache or deliver an old answer after a policy or interface handoff.
+    void renewDns(String reason) {
+        dns = new DnsSession();
+        if (vpn != null) DnsHistory.reset(reason);
+    }
+
+    void applyDns(Policy policy, Routing routing) {
+        filtered = policy.adScope == Policy.AdScope.STANDARD && routing.mode != Routing.Mode.DIRECT
+                ? policy.blockedDomains : Collections.emptySet();
+        renewDns("分流設定已套用");
+    }
+
+    @Override public void clearDNSCache() { renewDns("核心要求更新"); }
+
+    private String dnsSource() { return "系統 DNS · 直連 · " + (wifi ? "Wi-Fi" : "底層網路"); }
+
+    private void deliver(io.nekohasekai.libbox.ExchangeContext ctx, Network network, DnsSession session,
+                         byte[] request, byte[] answer, boolean hit) {
+        if (session != dns || !network.equals(currentNetwork())) {
+            ctx.errnoCode(android.system.OsConstants.ENETDOWN);
+            return;
+        }
+        try {
+            DnsPacket reply = DnsPacket.answer(request, answer);
+            if (reply.type == 1 || reply.type == 28) {
+                boolean ad = DnsPacket.listed(reply.name, filtered);
+                boolean refuse = reply.refuse();
+                if (vpn != null) {
+                    DnsHistory.observed(dnsSource() + (hit ? " · 快取" : ""), reply,
+                            DnsHistory.describe(reply, ad && refuse, true));
+                }
+                // Keep intentional sinkholes blocked. Never look up the same name
+                // on a third-party resolver or connect to a phone-local service.
+                if (refuse) answer = DnsPacket.noData(request);
+                else if (!hit) session.store(request, answer, reply, android.os.SystemClock.elapsedRealtime());
+            }
+        } catch (java.io.IOException ignored) {
+            // Not a supported diagnostic packet. Leave full wire validation to the core.
+        }
+        if (session != dns || !network.equals(currentNetwork())) ctx.errnoCode(android.system.OsConstants.ENETDOWN);
+        else ctx.rawSuccess(answer);
+    }
+
     @Override public synchronized void startDefaultInterfaceMonitor(InterfaceUpdateListener listener) {
         interfaceListener = listener;
         if (connectivity == null) return;
@@ -302,6 +349,7 @@ final class LibboxPlatform implements PlatformInterface {
 
     private void networkChanged() {
         Network network = defaultNetwork;
+        renewDns(blocked || network == null ? "底層網路不可用" : wifi ? "Wi-Fi 更新" : "底層網路更新");
         if (vpn != null) {
             try {
                 vpn.setUnderlyingNetworks(network == null || blocked ? new Network[0] : new Network[]{network});
@@ -362,11 +410,16 @@ final class LibboxPlatform implements PlatformInterface {
         return new LocalDNSTransport() {
             @Override public boolean raw() { return Build.VERSION.SDK_INT >= 29; }
 
-            // Only called when raw() is true, i.e. API 29+.
+            // SDK 36 declares QueryFlag as an enum, but rawQuery explicitly documents
+            // combining the bit flags. Keep NO_RETRY and request both cache controls.
+            @android.annotation.SuppressLint("WrongConstant")
             @androidx.annotation.RequiresApi(29)
             @Override public void exchange(io.nekohasekai.libbox.ExchangeContext ctx, byte[] message) throws Exception {
+                DnsSession session = dns;
                 Network network = currentNetwork();
                 if (network == null) { ctx.errnoCode(android.system.OsConstants.ENETDOWN); return; }
+                byte[] cached = session.lookup(message, android.os.SystemClock.elapsedRealtime());
+                if (cached != null) { deliver(ctx, network, session, message, cached, true); return; }
                 java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
                 java.util.concurrent.atomic.AtomicBoolean complete = new java.util.concurrent.atomic.AtomicBoolean();
                 android.os.CancellationSignal cancel = new android.os.CancellationSignal();
@@ -376,15 +429,18 @@ final class LibboxPlatform implements PlatformInterface {
                         done.countDown();
                     }
                 });
-                android.net.DnsResolver.getInstance().rawQuery(network, message, android.net.DnsResolver.FLAG_NO_RETRY,
+                int flags = android.net.DnsResolver.FLAG_NO_RETRY
+                        | android.net.DnsResolver.FLAG_NO_CACHE_LOOKUP | android.net.DnsResolver.FLAG_NO_CACHE_STORE;
+                android.net.DnsResolver.getInstance().rawQuery(network, message, flags,
                         Runnable::run, cancel, new android.net.DnsResolver.Callback<byte[]>() {
                             @Override public void onAnswer(byte[] answer, int rcode) {
                                 if (!complete.compareAndSet(false, true)) return;
-                                try { ctx.rawSuccess(answer); } finally { done.countDown(); }
+                                try { deliver(ctx, network, session, message, answer, false); } finally { done.countDown(); }
                             }
                             @Override public void onError(android.net.DnsResolver.DnsException error) {
                                 if (!complete.compareAndSet(false, true)) return;
                                 try {
+                                    if (vpn != null && session == dns) DnsHistory.add(dnsSource() + " · 查詢失敗");
                                     if (error.getCause() instanceof android.system.ErrnoException) {
                                         ctx.errnoCode(((android.system.ErrnoException) error.getCause()).errno);
                                     } else {
@@ -404,6 +460,7 @@ final class LibboxPlatform implements PlatformInterface {
             }
 
             @Override public void lookup(io.nekohasekai.libbox.ExchangeContext ctx, String network, String domain) throws Exception {
+                DnsSession session = dns;
                 Network underlying = currentNetwork();
                 if (underlying == null) { ctx.errnoCode(android.system.OsConstants.ENETDOWN); return; }
                 try {
@@ -416,7 +473,8 @@ final class LibboxPlatform implements PlatformInterface {
                         int zone = host.indexOf('%');
                         out.append(zone >= 0 ? host.substring(0, zone) : host);
                     }
-                    ctx.success(out.toString());
+                    if (session != dns || !underlying.equals(currentNetwork())) ctx.errnoCode(android.system.OsConstants.ENETDOWN);
+                    else ctx.success(out.toString());
                 } catch (java.net.UnknownHostException e) {
                     ctx.errorCode(3); // NXDOMAIN
                 }

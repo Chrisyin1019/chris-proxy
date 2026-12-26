@@ -75,7 +75,7 @@ public final class MainActivity extends AppCompatActivity {
     private static final String KEY_THEME_MODE = "theme_mode";
     private static final String KEY_DEVICE_NAME = "device_name";
 
-    private enum Screen { HOME, NODES, RULES, APPS, RULE_SETS, IMPORT, VOCABULARY, SETTINGS, SSIDS, LOGS, TRANSFER_EXPORT, TRANSFER_IMPORT, SUBSCRIPTIONS }
+    private enum Screen { HOME, NODES, RULES, APPS, RULE_SETS, IMPORT, VOCABULARY, SETTINGS, SSIDS, LOGS, DNS, TRANSFER_EXPORT, TRANSFER_IMPORT, SUBSCRIPTIONS }
     private enum ExportStep { WAITING, REQUEST, APPROVED, DONE, FAILED }
     private enum ImportStep { CONNECTING, CHECK, OTP, FAILED }
     private enum CardStyle { PRIMARY, TONAL, WARNING, DANGER, PLAIN }
@@ -202,6 +202,7 @@ public final class MainActivity extends AppCompatActivity {
     private void goBack() {
         switch (screen) {
             case HOME: moveTaskToBack(true); return;
+            case DNS: showLogs(); return;
             case SSIDS: showSettings(); return;
             case VOCABULARY:
             case RULE_SETS:
@@ -351,7 +352,7 @@ public final class MainActivity extends AppCompatActivity {
         switch (screen) {
             case NODES: case SUBSCRIPTIONS: return R.id.tab_nodes;
             case RULES: case RULE_SETS: case IMPORT: case APPS: case VOCABULARY: return R.id.tab_rules;
-            case LOGS: return R.id.tab_logs;
+            case LOGS: case DNS: return R.id.tab_logs;
             case SETTINGS: case SSIDS: case TRANSFER_EXPORT: case TRANSFER_IMPORT: return R.id.tab_settings;
             default: return R.id.tab_home;
         }
@@ -382,7 +383,7 @@ public final class MainActivity extends AppCompatActivity {
         screen = next;
         title.setPadding(isChild(next) ? dp(4) : dp(12), 0, dp(8), 0);
         title.setText(heading);
-        refreshButton.setVisibility(next == Screen.HOME || next == Screen.RULE_SETS || next == Screen.LOGS
+        refreshButton.setVisibility(next == Screen.HOME || next == Screen.RULE_SETS || next == Screen.LOGS || next == Screen.DNS
                 || next == Screen.SUBSCRIPTIONS
                 ? View.VISIBLE : View.GONE);
         page.removeAllViews();
@@ -393,6 +394,7 @@ public final class MainActivity extends AppCompatActivity {
         if (screen == Screen.RULE_SETS) refreshAllRuleSets();
         else if (screen == Screen.SUBSCRIPTIONS) refreshSubscriptions(SubscriptionStore.list(this), true);
         else if (screen == Screen.LOGS) showLogs();
+        else if (screen == Screen.DNS) showDns();
         else if (ProxyVpnService.state().live()) checkNow();
         else probeEgress();
     }
@@ -2820,12 +2822,75 @@ public final class MainActivity extends AppCompatActivity {
 
     private void showLogs() {
         enter(Screen.LOGS, "運行記錄");
-        TextView log = text(AppLogger.tail(this, 12000), 14, textColor());
+        page.addView(card(0, "DNS 診斷", "查詢網域、查看解析來源與分流結果", CardStyle.TONAL, this::showDns));
+        page.addView(sectionLabel("最近記錄"));
+        List<String> lines = java.util.Arrays.asList(AppLogger.tail(this, 12000).split("\n"));
+        Collections.reverse(lines);
+        TextView log = text(String.join("\n", lines), 14, textColor());
         log.setLineSpacing(dp(3), 1.08f);
         log.setTypeface(Typeface.MONOSPACE);
         log.setTextIsSelectable(true);
         page.addView(log);
-        pageScroll.post(() -> { if (screen == Screen.LOGS) pageScroll.fullScroll(View.FOCUS_DOWN); });
+    }
+
+    private boolean checkingDns;
+    private String dnsInput = "";
+
+    private void showDns() {
+        enter(Screen.DNS, "DNS 診斷");
+        muted("使用目前 VPN 的網域與 Wi-Fi 規則查詢 A 和 AAAA，不指定 App。");
+        EditText domain = field("網域，例如 www.google.com", true);
+        domain.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        domain.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        domain.setText(dnsInput);
+        domain.setEnabled(!checkingDns);
+        domain.setSelectAllOnFocus(true);
+        page.addView(domain);
+        LinearLayout commands = new LinearLayout(this);
+        Button run = pillButton(checkingDns ? "查詢中…" : "查詢", true);
+        Button clear = pillButton("清除記錄", false);
+        run.setEnabled(!checkingDns);
+        clear.setEnabled(!checkingDns);
+        run.setOnClickListener(v -> {
+            String host;
+            try { host = DnsPacket.host(domain.getText().toString()); }
+            catch (IllegalArgumentException bad) { domain.setError("請輸入網域，不含網址、IP 或路徑"); return; }
+            ProbePlan plan = ProxyVpnService.probePlan();
+            if (plan == null || plan.diagnostic == null || ProxyVpnService.routes.busy()
+                    || !ProxyVpnService.state().live() || ProxyVpnService.state() == ProxyVpnService.State.WAITING) {
+                toast("請等 VPN 連線及分流設定就緒");
+                return;
+            }
+            dnsInput = host;
+            checkingDns = true;
+            domain.clearFocus();
+            getSystemService(android.view.inputmethod.InputMethodManager.class)
+                    .hideSoftInputFromWindow(domain.getWindowToken(), 0);
+            boolean wifi = ProxyVpnService.wifiMatched();
+            long revision = DnsHistory.revision();
+            showDns();
+            new Thread(() -> {
+                try { plan.diagnostic.run(plan, host, wifi, revision); }
+                catch (RuntimeException error) { DnsHistory.add("手動查詢失敗"); }
+                runOnUiThread(() -> {
+                    checkingDns = false;
+                    if (screen == Screen.DNS && !isDestroyed() && !isFinishing()) showDns();
+                });
+            }, "dns-check").start();
+        });
+        clear.setOnClickListener(v -> { DnsHistory.clear(); dnsInput = ""; showDns(); });
+        commands.addView(run, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(0, -2, 1);
+        space.setMarginStart(dp(10));
+        commands.addView(clear, space);
+        page.addView(commands);
+        page.addView(sectionLabel("最近解析"));
+        muted("顯示手動查詢、系統 DNS 與網路切換。最近 48 筆只留在記憶體，不隨記錄分享。");
+        TextView history = text(DnsHistory.text(), 14, textColor());
+        history.setLineSpacing(dp(3), 1.07f);
+        history.setTextIsSelectable(true);
+        page.addView(history);
     }
 
     // ------------------------------------------------------- config transfer

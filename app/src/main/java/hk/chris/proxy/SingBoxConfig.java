@@ -75,7 +75,7 @@ final class SingBoxConfig {
 
             CompiledRules compiled = new CompiledRules(policy, routing, nodeIds, ruleSets, apps);
             root.put("route", route(policy, routing, nodeIds, compiled));
-            root.put("dns", splitDns(policy, routing, nodeIds, compiled));
+            root.put("dns", vpnDns(splitDns(policy, routing, nodeIds, compiled)));
             return root.toString();
         } catch (JSONException e) {
             throw new IllegalStateException("無法產生 sing-box 設定", e);
@@ -116,6 +116,22 @@ final class SingBoxConfig {
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    // The Android resolver caches answers by VPN netId, which usually survives a
+    // mode reload, Wi-Fi handoff or SIM change. Only cache inside the current
+    // physical-network generation. Never give Android a reusable TUN answer.
+    private static JSONObject vpnDns(JSONObject dns) throws JSONException {
+        JSONArray rules = dns.optJSONArray("rules");
+        if (rules == null) rules = new JSONArray();
+        // Include the implicit FINAL, without redirecting the core's own lookups.
+        rules.put(new JSONObject().put("inbound", new JSONArray().put("tun-in").put(ProbePlan.TAG))
+                .put("action", "route").put("server", dns.getString("final")));
+        for (int i = 0; i < rules.length(); i++) {
+            JSONObject rule = rules.getJSONObject(i);
+            if (rule.has("server")) rule.put("rewrite_ttl", 0).put("disable_cache", true);
+        }
+        return dns.put("disable_cache", true).put("rules", rules);
     }
 
     static String nodeTag(String id) {

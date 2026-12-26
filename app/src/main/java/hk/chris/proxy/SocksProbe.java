@@ -80,13 +80,21 @@ final class SocksProbe {
     }
 
     void tunnel(Socket socket, ProbePlan plan, boolean wifi, String host, int timeout) throws IOException {
+        connect(socket, plan, plan.username(wifi), host, timeout);
+    }
+
+    void dns(Socket socket, ProbePlan plan) throws IOException {
+        connect(socket, plan, plan.user + "-dns", null, 5500);
+    }
+
+    private void connect(Socket socket, ProbePlan plan, String user, String host, int timeout) throws IOException {
         socket.connect(new InetSocketAddress("127.0.0.1", plan.port), 1500);
         socket.setSoTimeout(1500);
         DataInputStream in = new DataInputStream(socket.getInputStream());
         OutputStream out = socket.getOutputStream();
         out.write(new byte[]{5, 1, 2});
         if (in.readUnsignedByte() != 5 || in.readUnsignedByte() != 2) throw new IOException("檢測入口拒絕");
-        byte[] u = plan.username(wifi).getBytes(StandardCharsets.US_ASCII);
+        byte[] u = user.getBytes(StandardCharsets.US_ASCII);
         byte[] p = plan.password.getBytes(StandardCharsets.US_ASCII);
         ByteArrayOutputStream data = new ByteArrayOutputStream();
         data.write(1);
@@ -98,11 +106,15 @@ final class SocksProbe {
         if (in.readUnsignedByte() != 1 || in.readUnsignedByte() != 0) throw new IOException("檢測入口驗證失敗");
         authenticated = true;
         socket.setSoTimeout(timeout);
-        byte[] address = host.getBytes(StandardCharsets.US_ASCII);
         data.reset();
-        data.write(new byte[]{5, 1, 0, 3, (byte) address.length});
-        data.write(address);
-        data.write(new byte[]{1, (byte) 187});
+        if (host == null) {
+            data.write(new byte[]{5, 1, 0, 1, (byte) 172, 19, 0, 2, 0, 53});
+        } else {
+            byte[] address = host.getBytes(StandardCharsets.US_ASCII);
+            data.write(new byte[]{5, 1, 0, 3, (byte) address.length});
+            data.write(address);
+            data.write(new byte[]{1, (byte) 187});
+        }
         out.write(data.toByteArray());
         if (in.readUnsignedByte() != 5 || in.readUnsignedByte() != 0 || in.readUnsignedByte() != 0)
             throw new IOException("出口連線失敗");

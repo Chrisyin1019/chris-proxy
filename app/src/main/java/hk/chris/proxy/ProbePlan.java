@@ -16,6 +16,7 @@ final class ProbePlan {
     final String user;
     final String password;
     final String target;
+    DnsProbe diagnostic;
     final String wifiTarget;
     final boolean directFallback;
     final Set<String> directSsids;
@@ -104,6 +105,14 @@ final class ProbePlan {
                     .put("action", "route").put("outbound", wifiTarget));
         }
         if (target != null) rules.put(match(false).put("action", "route").put("outbound", target));
+        if (diagnostic != null) {
+            // No extra listener. A dedicated random account can only query
+            // the running router, never make outbound SOCKS connections.
+            users.put(new JSONObject().put("username", user + "-dns").put("password", password));
+            rules.put(new JSONObject().put("inbound", TAG).put("auth_user", user + "-dns")
+                    .put("network", "tcp").put("ip_cidr", "172.19.0.2/32").put("port", 53)
+                    .put("action", "hijack-dns"));
+        }
         rules.put(new JSONObject().put("inbound", TAG).put("action", "reject"));
         for (int i = 0; i < regular.length(); i++) rules.put(regular.get(i));
         route.put("rules", rules);

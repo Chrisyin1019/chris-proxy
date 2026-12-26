@@ -326,6 +326,7 @@ public final class ProxyVpnService extends VpnService {
             commandServer.start();
             if (generation != token) return;
             commandServer.startOrReloadService(next.config, new OverrideOptions());
+            nextPlatform.applyDns(next.policy, next.routing);
             ProbePlan plan = next.plan;
             main.post(() -> ready(token, plan));
         } catch (Exception e) {
@@ -438,6 +439,7 @@ public final class ProxyVpnService extends VpnService {
         boolean wifi = plan.matchesWifi(current.currentSsid());
         if (wifi != wifiMatched) {
             wifiMatched = wifi;
+            current.renewDns("Wi-Fi 規則變更");
             routes.networkChanged();
             publish(State.VERIFYING, "");
             refreshCore(generation, false);
@@ -550,7 +552,14 @@ public final class ProxyVpnService extends VpnService {
     private static final class Built {
         final String config;
         final ProbePlan plan;
-        Built(String config, ProbePlan plan) { this.config = config; this.plan = plan; }
+        final Policy policy;
+        final Routing routing;
+        Built(String config, ProbePlan plan, Policy policy, Routing routing) {
+            this.config = config;
+            this.plan = plan;
+            this.policy = policy;
+            this.routing = routing;
+        }
     }
 
     private Built buildConfig(ProbePlan current) throws Exception {
@@ -570,13 +579,14 @@ public final class ProxyVpnService extends VpnService {
             savedApps = AppRouteStore.snapshot(this);
         }
         Map<String, AppRoute> apps = AppRouteStore.resolve(this, savedApps, false);
-        String config = SingBoxConfig.build(profiles, selected, policy, routing,
-                RuleSetStore.loadEntries(this), apps);
+        Map<String, RuleListParser.Parsed> sets = RuleSetStore.loadEntries(this);
+        String config = SingBoxConfig.build(profiles, selected, policy, routing, sets, apps);
         // Core log goes to a file next to the app log, so data-plane failures are diagnosable.
         org.json.JSONObject json = new org.json.JSONObject(config);
         java.io.File core = new java.io.File(getFilesDir(), "logs/core.log");
         if (core.length() > 1024 * 1024 && !core.delete()) AppLogger.log(this, "WARN", "無法清理核心記錄");
-        json.getJSONObject("log").put("output", core.getPath());
+        // DNS info lines contain browsing history. Keep the detailed view in memory only.
+        json.getJSONObject("log").put("level", "warn").put("output", core.getPath());
         int port;
         if (current == null) {
             try (java.net.ServerSocket free = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
@@ -585,8 +595,9 @@ public final class ProxyVpnService extends VpnService {
         } else port = current.port;
         ProbePlan plan = ProbePlan.fromRoute(port, TransferServer.b64(TransferCrypto.random(9)),
                 TransferServer.b64(TransferCrypto.random(18)), json.getJSONObject("route"), routing, policy);
+        plan.diagnostic = new DnsProbe(routing, policy, sets);
         plan.install(json);
-        return new Built(json.toString(), plan);
+        return new Built(json.toString(), plan, policy, routing);
     }
 
     /**
@@ -620,7 +631,9 @@ public final class ProxyVpnService extends VpnService {
             }
             try {
                 if (generation != token) return;
+                platform.renewDns("切換分流");
                 commandServer.startOrReloadService(next.config, new OverrideOptions());
+                platform.applyDns(next.policy, next.routing);
                 AppLogger.log(this, "INFO", "分流設定已套用");
                 main.post(() -> ready(token, next.plan));
             } catch (Exception e) {
